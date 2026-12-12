@@ -250,7 +250,10 @@ export function createDeployManager(dependencies = {}) {
     for (let attempt = 0; attempt < 15 && Date.now() < deadline; attempt += 1) {
       const result = run('systemctl', ['show', '-p', 'ActiveState', '--value', unit], { timeoutMs: 2_000 });
       state = String(result?.stdout ?? '').trim();
-      if (commandFailed(result) || state === '' || state === 'inactive' || state === 'failed') return;
+      // A failed probe (for example a D-Bus timeout under memory pressure) says
+      // nothing about the scope; keep polling. Only a successful show can prove
+      // the scope is gone.
+      if (!commandFailed(result) && (state === '' || state === 'inactive' || state === 'failed')) return;
       if (attempt < 14 && Date.now() < deadline) await sleep(1_000);
     }
     warn(`teamclaude deploy: candidate scope ${unit} is still ${state || 'active'} after 15s`);

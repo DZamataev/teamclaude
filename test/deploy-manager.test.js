@@ -522,7 +522,9 @@ async function candidateFixture({
       }
       if (command === 'systemctl' && argv[0] === 'show') {
         const state = states.length > 1 ? states.shift() : states[0] ?? 'inactive';
-        return { code: 0, stdout: `${state}\n`, stderr: '' };
+        return typeof state === 'string'
+          ? { code: 0, stdout: `${state}\n`, stderr: '' }
+          : state;
       }
       if (command === 'systemd-run' || command === 'choom' || command === 'nice') {
         observed = { argv, options, mode: statSync(options.env.HOME).mode & 0o777 };
@@ -740,6 +742,31 @@ test('a timed-out candidate fails, kills the scoped unit, waits for it to drain,
     } finally {
       await f.cleanup();
     }
+  }
+});
+
+test('a failed scope probe does not count as drained', async () => {
+  const f = await candidateFixture({
+    testResult: { code: 1, stdout: '', stderr: 'timed out', timedOut: true },
+    scopeStates: [
+      { code: 1, stdout: '', stderr: 'D-Bus timeout' },
+      { code: 1, stdout: '', stderr: 'D-Bus timeout' },
+      'inactive',
+    ],
+  });
+  try {
+    await assert.rejects(f.manager.deployRef({ ref: 'master' }), /candidate tests timed out/);
+    const home = f.observed().options.env.HOME;
+    const shows = f.calls.filter(call => call.command === 'systemctl' && call.argv[0] === 'show');
+    assert.equal(shows.length, 3);
+    assert.equal(f.sleeps(), 2);
+    assert.ok(f.events.lastIndexOf('run systemctl show') < f.events.indexOf('rm'));
+    assert.deepEqual(f.warnings, []);
+    assert.equal(f.removals.length, 1);
+    assert.equal(f.removals[0], home);
+    assert.equal(existsSync(home), false);
+  } finally {
+    await f.cleanup();
   }
 });
 
