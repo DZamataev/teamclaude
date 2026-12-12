@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { existsSync as defaultExistsSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -39,6 +40,17 @@ export const TEST_TIMEOUT_MS = 120_000;
 export const SUITE_TIMEOUT_MS = 30 * 60_000;
 export const HEALTH_ATTEMPTS = 20;
 export const HEALTH_INTERVAL_MS = 1_000;
+// The calibrated cap for the candidate suite. One place to change it: the lead
+// fills in the values from verification V, and operators can override them for
+// a single deploy without editing the installed release.
+export const CANDIDATE_MEMORY_MAX = '400M';
+export const CANDIDATE_SWAP_MAX = '512M';
+export const CANDIDATE_CPU_WEIGHT = 20;
+export const CANDIDATE_OOM_SCORE_ADJ = 500;
+export const CANDIDATE_NICE = 19;
+const CANDIDATE_LIMIT = /^\d+[KMG]?$/;
+const CANDIDATE_MEMORY_MAX_ENV = 'TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX';
+const CANDIDATE_SWAP_MAX_ENV = 'TEAMCLAUDE_DEPLOY_TEST_SWAP_MAX';
 
 /**
  * @param {string} command
@@ -51,6 +63,9 @@ function defaultRun(command, argv, { cwd, timeoutMs = 30_000, stdio = 'pipe', en
     code: result.status ?? 1,
     stdout: result.stdout || '',
     stderr: result.stderr || result.error?.message || '',
+    // spawnSync only kills its direct child; the caller uses this to take down
+    // a systemd scope whose processes outlive it.
+    timedOut: /** @type {any} */ (result.error)?.code === 'ETIMEDOUT',
   };
 }
 
@@ -151,6 +166,72 @@ export function createDeployManager(dependencies = {}) {
   const now = dependencies.now || (() => new Date());
   const onStage = dependencies.onStage || (() => {});
   const uid = dependencies.uid ?? process.getuid?.();
+  const processEnv = dependencies.processEnv || process.env;
+  const exists = dependencies.existsSync || defaultExistsSync;
+  const candidateBaseDir = dependencies.candidateBaseDir
+    || (layout.platform === 'darwin' ? tmpdir() : '/var/tmp');
+  const warn = dependencies.warn || ((/** @type {string} */ message) => console.warn(message));
+  const log = dependencies.log || ((/** @type {string} */ message) => console.log(message));
+
+  /** @param {string} name */
+  function commandOnPath(name) {
+    const pathValue = processEnv.PATH || '';
+    return pathValue.split(':').some((/** @type {string} */ directory) => (
+      directory !== '' && exists(join(directory, name))
+    ));
+  }
+
+  /**
+   * @param {string} variable
+   * @param {string} fallback
+   */
+  function candidateLimit(variable, fallback) {
+    const value = processEnv[variable];
+    if (value === undefined || value === '') return fallback;
+    if (CANDIDATE_LIMIT.test(value)) return value;
+    warn(`teamclaude deploy: ignoring invalid ${variable}=${value}; using ${fallback}`);
+    return fallback;
+  }
+
+  // A root Linux host with a working system manager can put the whole test tree
+  // in one capped cgroup; without that, the best we can do is deprioritise it.
+  function candidateManager() {
+    if (layout.platform !== 'linux' || uid !== 0) return null;
+    if (!exists('/run/systemd/system')) return null;
+    const result = run('systemctl', ['is-system-running'], { timeoutMs: 5_000, env: processEnv });
+    const state = String(result?.stdout ?? '').trim();
+    return state === 'running' || state === 'degraded' ? state : null;
+  }
+
+  /** @param {{ path: string }} target */
+  function candidateTestArgv(target) {
+    const argv = ['--test', '--test-concurrency=1', `--test-timeout=${TEST_TIMEOUT_MS}`];
+    if (exists(join(target.path, 'test-helpers', 'isolate-env.js'))) {
+      argv.push('--import', './test-helpers/isolate-env.js');
+    }
+    return argv;
+  }
+
+  /**
+   * The environment is built, not inherited: a candidate suite must not see the
+   * deploy process's NODE_OPTIONS or its real HOME/config, or it can write to the
+   * live installation's state while that installation is still serving.
+   * @param {string} home
+   * @returns {Record<string, string>}
+   */
+  function candidateEnv(home) {
+    return {
+      PATH: processEnv.PATH || '/usr/local/bin:/usr/bin:/bin',
+      LANG: processEnv.LANG || 'C',
+      LC_ALL: processEnv.LC_ALL || 'C',
+      HOME: home,
+      XDG_CONFIG_HOME: join(home, '.config'),
+      XDG_DATA_HOME: join(home, '.local', 'share'),
+      XDG_STATE_HOME: join(home, '.local', 'state'),
+      XDG_CACHE_HOME: join(home, '.cache'),
+      TMPDIR: home,
+    };
+  }
 
   const runCandidateTests = dependencies.runCandidateTests || (async (/** @type {{ path: string }} */ candidate, /** @type {string} */ nodePath) => {
     // Serially. `node --test` defaults to one worker per core and each worker is
@@ -160,12 +241,53 @@ export function createDeployManager(dependencies = {}) {
     // safely. A deploy must not be able to take down the thing it is deploying,
     // so the verification step gives up wall-clock time to stay within the
     // machine it runs on.
-    const result = run(nodePath, ['--test', '--test-concurrency=1', `--test-timeout=${TEST_TIMEOUT_MS}`], {
-      cwd: candidate.path,
-      timeoutMs: SUITE_TIMEOUT_MS,
-      stdio: 'inherit',
-    });
-    if (commandFailed(result)) throw new Error(`candidate tests exited ${result?.code ?? result?.status ?? 'unknown'}`);
+    const suffix = now().toISOString().replace(/[-:.]/g, '');
+    const home = join(candidateBaseDir, `teamclaude-candidate-${suffix}`);
+    await fs.mkdir(home, { recursive: true, mode: 0o700 });
+    // mkdir does not tighten a directory left behind by an earlier run.
+    await fs.chmod(home, 0o700);
+    try {
+      const argv = candidateTestArgv(candidate);
+      /** @type {string | null} */
+      let unit = null;
+      let command;
+      let commandArgv;
+      if (candidateManager()) {
+        unit = `teamclaude-candidate-${suffix}`;
+        const memoryMax = candidateLimit(CANDIDATE_MEMORY_MAX_ENV, CANDIDATE_MEMORY_MAX);
+        const swapMax = candidateLimit(CANDIDATE_SWAP_MAX_ENV, CANDIDATE_SWAP_MAX);
+        command = 'systemd-run';
+        commandArgv = [
+          '--scope', '--quiet', '--collect', `--unit=${unit}`,
+          '-p', `MemoryMax=${memoryMax}`, '-p', `MemorySwapMax=${swapMax}`, '-p', `CPUWeight=${CANDIDATE_CPU_WEIGHT}`,
+          '--', 'choom', '-n', String(CANDIDATE_OOM_SCORE_ADJ), '--', 'nice', '-n', String(CANDIDATE_NICE),
+          nodePath, ...argv,
+        ];
+        log(`teamclaude deploy: running candidate tests in a systemd scope (${unit}, MemoryMax=${memoryMax}, MemorySwapMax=${swapMax})`);
+      } else if (layout.platform === 'linux' && commandOnPath('choom')) {
+        command = 'choom';
+        commandArgv = ['-n', String(CANDIDATE_OOM_SCORE_ADJ), '--', 'nice', '-n', String(CANDIDATE_NICE), nodePath, ...argv];
+        log('teamclaude deploy: running candidate tests with choom and nice');
+      } else {
+        command = 'nice';
+        commandArgv = ['-n', String(CANDIDATE_NICE), nodePath, ...argv];
+        log('teamclaude deploy: running candidate tests with nice only');
+      }
+      const result = run(command, commandArgv, {
+        cwd: candidate.path,
+        timeoutMs: SUITE_TIMEOUT_MS,
+        stdio: 'inherit',
+        env: candidateEnv(home),
+      });
+      if (result?.timedOut && unit) {
+        // The scope is not a child of systemd-run: kill the unit so no test
+        // worker keeps running beside the live proxy after the timeout.
+        run('systemctl', ['kill', '--signal=KILL', unit], { timeoutMs: 10_000 });
+      }
+      if (commandFailed(result)) throw new Error(`candidate tests exited ${result?.code ?? result?.status ?? 'unknown'}`);
+    } finally {
+      await fs.rm(home, { recursive: true, force: true });
+    }
   });
 
   const checkHealth = dependencies.checkHealth || (async (/** @type {any} */ metadata) => {
