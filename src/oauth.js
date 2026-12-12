@@ -270,9 +270,12 @@ export function isRefreshRejection(err) {
  * timeout, a reset or any other failure once connected is not retried: the
  * token endpoint may have rotated the token as it answered, and sending the
  * same refresh token again is a reuse. A tunnel an account's routing proxy
- * fails to open arrives wrapped as ROUTING_FAILED (account-routing.js) and is
- * not retried either; the proxy's own refresh path then holds that account out
- * of rotation (markRoutingFailed).
+ * fails to open arrives wrapped as ROUTING_FAILED (account-routing.js) with the
+ * socket error as its `cause`: retried on the same never-sent causes (the proxy
+ * refuses the connection, its name does not resolve, it is unreachable), not on
+ * a CONNECT or SOCKS refusal, a timeout or a reset. Once the attempts are spent,
+ * the proxy's own refresh path holds that account out of rotation
+ * (markRoutingFailed).
  * `routing` is the account's own egress proxy (account-routing.js); null goes
  * by the fleet path (upstream proxy when configured, direct otherwise).
  * `budgetMs`, the time a lock held for this renewal has left
