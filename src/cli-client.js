@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { loadOrCreateConfig, atomicConfigUpdate } from './config.js';
 import { resolveClientAuth } from './server.js';
 import { sanitizeText } from './safe-text.js';
+import { weeklyLimitFor } from './usage/limits.js';
 
 const CLIENT_USAGE = [
   'Usage: teamclaude client add <name> [--scope full|inference] [--weekly-usd <n>] [--note <text>]',
@@ -54,7 +55,7 @@ export async function clientCommand(argv, { notifyRunningServer }) {
       return;
     }
     const status = await readStatus(config);
-    const rows = entries.map(entry => clientRow(entry, status));
+    const rows = entries.map(entry => clientRow(entry, status, config.proxy?.apiKey));
     if (options.json === true) {
       await writeStdout(`${JSON.stringify(rows.map(row => {
         const out = /** @type {any} */ ({ ...row });
@@ -336,28 +337,35 @@ function findOne(entries, name) {
  * One list row: the cells printed in the table and the object --json emits.
  * @param {{ name: string, key: string, scope: unknown, weeklyUsd?: unknown, note?: unknown, createdAt?: unknown }} entry
  * @param {any|null} status
+ * @param {unknown} [apiKey]
  */
-function clientRow(entry, status) {
+function clientRow(entry, status, apiKey) {
   const name = configuredClientName(entry.name) ?? '';
   const scope = entry.scope === undefined || entry.scope === 'full' ? 'full' : 'inference';
-  const limit = weeklyLimit(entry);
+  const limitMicro = weeklyLimitFor(entry);
+  // weeklyLimitFor answers in micro-dollars; the table and JSON show dollars.
+  const limit = typeof limitMicro === 'number' ? limitMicro / 1_000_000 : limitMicro;
   const limitInfo = Array.isArray(status?.clientLimits)
     ? status.clientLimits.find((/** @type {any} */ row) => row?.name === name)
     : undefined;
-  const spentUsd = limit !== null && typeof limitInfo?.spentUsd === 'number' && Number.isFinite(limitInfo.spentUsd)
+  const refused = limitMicro === 'invalid' && limitInfo?.invalid === true;
+  const spentUsd = limit !== null && !refused && typeof limitInfo?.spentUsd === 'number' && Number.isFinite(limitInfo.spentUsd)
     ? limitInfo.spentUsd
     : null;
   const lastUsed = typeof status?.clients?.[name]?.lastUsed === 'string' ? status.clients[name].lastUsed : null;
   const createdAt = typeof entry.createdAt === 'string' && entry.createdAt ? entry.createdAt : null;
   const note = typeof entry.note === 'string' ? entry.note : null;
+  const sharedApiKey = typeof apiKey === 'string' && entry.key === apiKey;
 
   const spendCell = limit === null
     ? '—'
     : status == null
       ? '?'
-      : spentUsd == null
-        ? '?'
-        : `$${spentUsd.toFixed(2)}`;
+      : refused
+        ? 'refused'
+        : spentUsd == null
+          ? '?'
+          : `$${spentUsd.toFixed(2)}`;
   const weeklyCell = limit === null ? '—' : limit === 'invalid' ? 'invalid' : `$${limit.toFixed(2)}`;
   const lastCell = status == null ? '?' : lastUsed ?? '—';
 
@@ -370,9 +378,11 @@ function clientRow(entry, status) {
     lastUsed,
     createdAt,
     note,
+    sharedApiKey,
+    limitRefused: refused,
     display: [
       sanitizeText(name),
-      maskClientKey(entry.key),
+      `${maskClientKey(entry.key)}${sharedApiKey ? '  (shared apiKey)' : ''}`,
       scope,
       weeklyCell,
       spendCell,
@@ -383,18 +393,9 @@ function clientRow(entry, status) {
 }
 
 /**
- * Today's per-entry limit: `null` when the entry sets none, the number when it
- * is valid, `'invalid'` when it is present but unusable (the same reading the
- * server uses, usage/limits.js weeklyLimitFor).
- * @param {any} entry
+ * Today's per-entry limit comes from the server's own `weeklyLimitFor`, so the
+ * table and the refusal it describes cannot disagree at the edges.
  */
-function weeklyLimit(entry) {
-  const figure = entry?.weeklyUsd;
-  if (figure === undefined) return null;
-  return typeof figure === 'number' && Number.isFinite(figure) && figure >= 0.01 && figure <= MAX_WEEKLY_USD
-    ? figure
-    : 'invalid';
-}
 
 /** @param {string[][]} rows */
 function printTable(rows) {

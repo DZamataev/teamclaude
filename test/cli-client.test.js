@@ -159,6 +159,8 @@ test('client list prints the documented columns and masks keys', async () => {
   assert.equal(listed.code, 0, listed.stderr);
   assert.match(listed.stdout, /NAME\s+KEY\s+SCOPE\s+WEEKLY_USD\s+SPENT_THIS_WEEK\s+LAST_USED\s+CREATED/);
   assert.match(listed.stdout, /shared_api_key/);
+  assert.match(listed.stdout, /\(shared apiKey\)/, 'the shared credential is marked');
+  assert.equal((listed.stdout.match(/\(shared apiKey\)/g) || []).length, 1, 'only the matching entry');
   assert.match(listed.stdout, /full/, 'an entry without a scope reads full');
   assert.match(listed.stdout, /mbp/);
   assert.match(listed.stdout, /tc-01…cdef/);
@@ -216,6 +218,8 @@ test('client list --json reports spend and last use from a reachable server', as
         lastUsed: '2026-12-12T09:00:00.000Z',
         createdAt: null,
         note: 'nightly',
+        sharedApiKey: false,
+        limitRefused: false,
       },
       {
         name: 'plain',
@@ -226,6 +230,8 @@ test('client list --json reports spend and last use from a reachable server', as
         lastUsed: null,
         createdAt: null,
         note: null,
+        sharedApiKey: false,
+        limitRefused: false,
       },
     ]);
   });
@@ -270,6 +276,41 @@ test('client list reads status keylessly when no full-scope credential exists', 
   assert.equal(row.weeklyUsd, 5);
   assert.equal(row.spentUsd, 0, 'a keyless loopback status read answered');
   assert.equal(row.lastUsed, null, 'reachable but never used');
+});
+
+test('client list shows refused for a server-invalid limit and marks a shared key', async () => {
+  const configPath = await writeConfig({
+    apiKey: 'shared-secret',
+    clientKeys: [
+      { name: 'shared_api_key', key: 'shared-secret', weeklyUsd: 0.001 },
+      { name: 'bad', key: 'tc-bad-key-long-enough', weeklyUsd: 0.001 },
+    ],
+  });
+  await withStatus({
+    clientLimits: [
+      { name: 'shared_api_key', invalid: true },
+      { name: 'bad', invalid: true },
+    ],
+    clients: {},
+  }, async port => {
+    const config = JSON.parse(await readFile(configPath, 'utf8'));
+    config.proxy.port = port;
+    await writeFile(configPath, JSON.stringify(config));
+
+    const table = await runCli(configPath, ['client', 'list']);
+    assert.equal(table.code, 0, table.stderr);
+    assert.equal((table.stdout.match(/refused/g) || []).length, 2, 'both limits are refused');
+    assert.equal((table.stdout.match(/\(shared apiKey\)/g) || []).length, 1);
+
+    const json = await runCli(configPath, ['client', 'list', '--json']);
+    assert.equal(json.code, 0, json.stderr);
+    assert.deepEqual(JSON.parse(json.stdout).map(row => [
+      row.name, row.weeklyUsd, row.spentUsd, row.limitRefused, row.sharedApiKey,
+    ]), [
+      ['shared_api_key', null, null, true, true],
+      ['bad', null, null, true, false],
+    ]);
+  });
 });
 
 test('client rotate replaces the key, keeps every other field and reloads a running server', async t => {
