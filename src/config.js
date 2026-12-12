@@ -160,14 +160,18 @@ export async function writeJsonAtomic(path, value, { space = 2 } = {}) {
   }
   // The rename is durable only once the directory entry is: without this, a
   // power loss can bring back the old file, and with it a refresh token that
-  // upstream has already retired.
+  // upstream has already retired. Best effort: the rename has landed, so a
+  // filesystem that cannot sync a directory does not make the write a failure.
   await syncDirectory(dirname(path));
 }
 
+/** Directories whose fsync failed, each said once per process. */
+const directorySyncWarned = new Set();
+
 /**
- * fsync a directory. Not on Windows, which cannot open one for it; and a
- * filesystem that refuses to sync a directory (EISDIR, EINVAL, EPERM) is
- * taken at its word.
+ * fsync a directory, best effort. Not on Windows, which cannot open one for it.
+ * A filesystem that refuses (EISDIR, EINVAL, EPERM) is taken at its word; any
+ * other failure is said once per directory, and never fails the caller.
  * @param {string} dir
  */
 async function syncDirectory(dir) {
@@ -178,9 +182,12 @@ async function syncDirectory(dir) {
     await fh.sync();
   } catch (err) {
     const code = /** @type {NodeJS.ErrnoException} */ (err).code;
-    if (code !== 'EISDIR' && code !== 'EINVAL' && code !== 'EPERM') throw err;
+    if (code !== 'EISDIR' && code !== 'EINVAL' && code !== 'EPERM' && !directorySyncWarned.has(dir)) {
+      directorySyncWarned.add(dir);
+      console.error(`[TeamClaude] Could not sync the directory ${dir} after writing in it (${code || /** @type {Error} */ (err).message}); the write landed, but may not survive a power loss`);
+    }
   } finally {
-    await fh?.close();
+    await fh?.close().catch(() => {});
   }
 }
 

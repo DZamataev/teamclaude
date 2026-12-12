@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AccountManager } from '../src/account-manager.js';
 import { createRetryingWriter } from '../src/config.js';
-import { pendingRotation } from '../src/account-pairing.js';
+import { pendingRotation, rotationBaseline } from '../src/account-pairing.js';
 
 // Persist before publish (R1). A refresh rotates the refresh token: upstream
 // retires the one sent the moment it answers. So the new pair is written to the
@@ -241,9 +241,9 @@ test('a generation replaced before it was written settles coalesced, and the new
     return 'committed';
   }, { log: () => {}, sleep: () => new Promise(() => {}) });
   const row = { refreshToken: 'rt-0' };
-  const one = writer.writeAndReport('a', (p) => pendingRotation(p, row, { refreshToken: 'rt-1' }));
+  const one = writer.writeAndReport('a', (p) => pendingRotation(p, rotationBaseline(row), { refreshToken: 'rt-1' }));
   assert.equal(await one.first, 'pending');
-  const two = writer.writeAndReport('a', (p) => pendingRotation(p, { refreshToken: 'rt-1' }, { refreshToken: 'rt-2' }));
+  const two = writer.writeAndReport('a', (p) => pendingRotation(p, rotationBaseline({ refreshToken: 'rt-1' }), { refreshToken: 'rt-2' }));
   assert.equal(await one.final, 'coalesced');
   assert.equal(await two.final, 'committed');
   assert.equal(written.length, 1);
@@ -296,7 +296,7 @@ test('after a committed rotation, a restart from the file clears a stale rejecti
     }).then(() => outcome);
   });
   const m = manager();
-  m.setTokenPersister((account, tokens) => writer.writeAndReport(account, (p) => pendingRotation(p, row, tokens)));
+  m.setTokenPersister((account, tokens, info) => writer.writeAndReport(account, (p) => pendingRotation(p, rotationBaseline(row, info.sent), tokens)));
   await logged(() => m.ensureTokenFresh(0));
 
   // Restart: the account is built from the file, and the state is restored onto it.
@@ -326,7 +326,7 @@ const moduleUrl = (/** @type {string} */ rel) => pathToFileURL(fileURLToPath(new
 const CHILD = `
 import { AccountManager } from ${JSON.stringify(moduleUrl('../src/account-manager.js'))};
 import { createRetryingWriter, atomicConfigUpdate, SKIP_WRITE, loadConfig } from ${JSON.stringify(moduleUrl('../src/config.js'))};
-import { applyRefreshedTokens, pendingRotation } from ${JSON.stringify(moduleUrl('../src/account-pairing.js'))};
+import { applyRefreshedTokens, pendingRotation, rotationBaseline } from ${JSON.stringify(moduleUrl('../src/account-pairing.js'))};
 const failFirst = process.env.TC_TEST_FAIL_FIRST === '1';
 let attempts = 0;
 const writer = createRetryingWriter((account, pending) => {
@@ -344,7 +344,7 @@ const row = config.accounts[0];
 const m = new AccountManager(config.accounts, 0.98, {
   refreshFn: async () => ({ accessToken: 'at-new', refreshToken: 'rt-new', expiresAt: Date.now() + 3600000 }),
 });
-m.setTokenPersister((account, tokens) => writer.writeAndReport(account, (p) => pendingRotation(p, row, tokens)));
+m.setTokenPersister((account, tokens, info) => writer.writeAndReport(account, (p) => pendingRotation(p, rotationBaseline(row, info.sent), tokens)));
 await m.ensureTokenFresh(0);
 process.stdout.write('READY ' + m.accounts[0].refreshToken + '\\n');
 setInterval(() => {}, 1 << 30);
@@ -393,14 +393,14 @@ for (const failFirst of [false, true]) {
 test('a rotation of an importFrom entry never overwrites a credential installed meanwhile', async () => {
   const { applyRefreshedTokens } = await import('../src/account-pairing.js');
   const row = { id: 'a-id', importFrom: '~/.claude/.credentials.json' };
-  const pending = pendingRotation(undefined, row, { accessToken: 'at-1', refreshToken: 'rt-1', expiresAt: 2 });
+  const pending = pendingRotation(undefined, rotationBaseline(row), { accessToken: 'at-1', refreshToken: 'rt-1', expiresAt: 2 });
   assert.deepEqual(pending.noInline, { importFrom: '~/.claude/.credentials.json', longLived: false });
   assert.deepEqual([...pending.accept], ['rt-1']);
 
   const untouched = { id: 'a-id', importFrom: '~/.claude/.credentials.json' };
   assert.equal(applyRefreshedTokens(untouched, pending), true);
   // Its own earlier write is no obstacle either.
-  assert.equal(applyRefreshedTokens({ ...untouched }, pendingRotation(pending, row, { refreshToken: 'rt-2' })), true);
+  assert.equal(applyRefreshedTokens({ ...untouched }, pendingRotation(pending, rotationBaseline(row), { refreshToken: 'rt-2' })), true);
 
   const longLived = { id: 'a-id', accessToken: 'year', longLived: true };
   assert.equal(applyRefreshedTokens(longLived, pending), false);
@@ -409,4 +409,136 @@ test('a rotation of an importFrom entry never overwrites a credential installed 
   assert.equal(applyRefreshedTokens(signedIn, pending), false);
   const delegatedElsewhere = { id: 'a-id', importFrom: '/other/file.json' };
   assert.equal(applyRefreshedTokens(delegatedElsewhere, pending), false);
+});
+
+// ── the server's token persistence (createTokenPersistence) on a real file ────
+
+/** A config file with `accounts`, TEAMCLAUDE_CONFIG pointing at it for the test. */
+async function configFile(t, accounts) {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-persistence-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'teamclaude.json');
+  const prev = process.env.TEAMCLAUDE_CONFIG;
+  process.env.TEAMCLAUDE_CONFIG = path;
+  t.after(() => { if (prev === undefined) delete process.env.TEAMCLAUDE_CONFIG; else process.env.TEAMCLAUDE_CONFIG = prev; });
+  await writeFile(path, JSON.stringify({ proxy: { port: 1, apiKey: 'k' }, upstreamProxy: false, accounts }));
+  return { path, read: async () => JSON.parse(await readFile(path, 'utf8')) };
+}
+
+/** A server-shaped setup: in-memory config rows, a manager built from them, the persistence. */
+async function persistenceFor(rows, { reload = async () => {}, log = () => {}, writerOptions = {} } = {}) {
+  const { createTokenPersistence } = await import('../src/account-pairing.js');
+  const config = { accounts: rows.map(r => ({ ...r })) };
+  const am = new AccountManager(config.accounts, 0.98, { refreshFn: async () => ({ ...NEW }) });
+  const persistence = createTokenPersistence({ accountManager: am, config, reload, log, writerOptions });
+  am.setTokenPersister((account, tokens, info) => persistence.persist(account, tokens, info));
+  am.onTokenSuperseded((account) => persistence.superseded(account));
+  am.onTokenRefresh((idx, tokens, info) => { if (!info) persistence.installed(idx, tokens); });
+  return { am, config, persistence };
+}
+
+const OLD_ROW = { id: 'a-id', name: 'a', type: 'oauth', accessToken: 'at-old', refreshToken: 'rt-old', expiresAt: Date.now() - 1000 };
+
+// T2-R1-1: tokens installed outside a grant (the store, a reload) used to be
+// written against their own value as baseline, so the disk row holding the old
+// token refused them and they were never saved.
+test('tokens installed through the listener are saved over the row that holds the old token', async (t) => {
+  const file = await configFile(t, [OLD_ROW]);
+  const { am, persistence } = await persistenceFor([OLD_ROW]);
+  am.updateAccountTokens(0, { accessToken: 'at-S', refreshToken: 'rt-S', expiresAt: Date.now() + 3_600_000 });
+  await until(() => persistence.writer.pendingKeys().length === 0);
+  const row = (await file.read()).accounts[0];
+  assert.equal(row.refreshToken, 'rt-S', 'the write landed');
+  assert.equal(row.accessToken, 'at-S');
+});
+
+test('the baseline is copied when the rotation begins, not read off a row that has moved on', () => {
+  const row = { refreshToken: 'rt-0' };
+  const baseline = rotationBaseline(row);
+  row.refreshToken = 'rt-S'; // syncRefreshedTokens, before the writer asks for the value
+  const pending = pendingRotation(undefined, baseline, { refreshToken: 'rt-S' });
+  assert.deepEqual([...pending.accept].sort(), ['rt-0', 'rt-S']);
+  // With no row at all, the token the grant was sent with is the baseline.
+  assert.deepEqual(rotationBaseline(null, 'rt-sent'), { from: ['rt-sent'], noInline: null });
+});
+
+// T2-R1-2: a superseded rotation drops the minted pair; the account takes the
+// disk row's credential directly, even one that expires sooner than the pair it
+// held (a reload's staleness rule would have kept the retired pair).
+test('after a superseded save the account holds the disk row\'s credential, not the retired pair', async (t) => {
+  const signedIn = { ...OLD_ROW, accessToken: 'at-signin', refreshToken: 'rt-signin', expiresAt: Date.now() + 60_000 };
+  await configFile(t, [signedIn]);
+  let reloads = 0;
+  const { am, persistence } = await persistenceFor([{ ...OLD_ROW, expiresAt: Date.now() + 120_000 }], { reload: async () => { reloads += 1; } });
+  am.accounts[0].expiresAt = Date.now() - 1000; // due for renewal now
+  await logged(() => am.ensureTokenFresh(0));
+  // The adopted credential is written back onto its own row: let that settle.
+  await until(() => persistence.writer.pendingKeys().length === 0);
+  assert.equal(am.accounts[0].refreshToken, 'rt-signin');
+  assert.equal(am.accounts[0].credential, 'at-signin');
+  assert.equal(reloads, 0, 'taken by entry id, not through a reload');
+});
+
+// Lead ruling: no disk row of the id while the account is still in the fleet
+// does not drop the pair. It is published with the save pending, said once,
+// and retried; an account removed from the fleet is dropped.
+test('no disk row for an account still in the fleet: published pending, said once, retried until it leaves', async (t) => {
+  await configFile(t, [{ ...OLD_ROW, id: 'other-id', name: 'other' }]);
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {(() => void)[]} */
+  const retries = [];
+  const { am, persistence } = await persistenceFor([OLD_ROW], {
+    log: (line) => errors.push(line),
+    writerOptions: { log: () => {}, sleep: () => new Promise((r) => retries.push(() => r(undefined))) },
+  });
+  await logged(() => am.ensureTokenFresh(0));
+  assert.equal(am.accounts[0].refreshToken, 'rt-new', 'the minted pair is kept');
+  assert.ok(am.accounts[0]._persistPending, 'its save is pending');
+  await until(() => retries.length === 1);
+  retries.shift()?.();
+  await until(() => retries.length === 1);
+  assert.deepEqual(persistence.writer.pendingKeys(), [am.accounts[0]], 'still being retried');
+  assert.equal(errors.filter(l => /ERROR: the refreshed token of "a" cannot be saved: no row/.test(l)).length, 1, errors.join('\n'));
+  // Removed from the fleet: the next attempt drops it.
+  const account = am.accounts[0];
+  am.removeAccount(0);
+  retries.shift()?.();
+  await until(() => persistence.writer.pendingKeys().length === 0);
+  assert.equal(account._persistPending ?? null, null);
+});
+
+// T2-R1-5: the directory fsync after a landed rename is best effort.
+test('a directory that cannot be synced warns once and the write still counts as committed', async (t) => {
+  const file = await configFile(t, [OLD_ROW]);
+  const fsp = (await import('node:fs/promises')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { stat } = await import('node:fs/promises');
+  const realOpen = fsp.open;
+  t.mock.method(fsp, 'open', async (/** @type {any} */ target, /** @type {any} */ flags, /** @type {any} */ mode) => {
+    const handle = await realOpen(target, flags, mode);
+    if (flags === 'r' && (await stat(target)).isDirectory()) {
+      return { sync: async () => { throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' }); }, close: () => handle.close() };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  /** @type {string[]} */
+  const warnings = [];
+  const orig = console.error;
+  console.error = (...args) => { warnings.push(args.join(' ')); };
+  try {
+    const cfg = await import('../src/config.js');
+    const outcomes = [];
+    for (const token of ['rt-1', 'rt-2']) {
+      outcomes.push(await cfg.atomicConfigUpdate((config) => { config.accounts[0].refreshToken = token; }).then(() => 'committed', (err) => `failed: ${err.message}`));
+    }
+    assert.deepEqual(outcomes, ['committed', 'committed']);
+  } finally {
+    console.error = orig;
+  }
+  assert.equal((await file.read()).accounts[0].refreshToken, 'rt-2');
+  const syncWarnings = warnings.filter(l => /Could not sync the directory .* \(ENOTSUP\)/.test(l));
+  assert.equal(syncWarnings.length, 1, warnings.join('\n'));
 });

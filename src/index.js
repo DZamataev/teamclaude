@@ -6,7 +6,7 @@ import { createWriteStream, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import net from 'node:net';
 import { join } from 'node:path';
-import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, createRetryingWriter, SKIP_WRITE, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
+import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting, settleTokensForShutdown } from './account-manager.js';
@@ -36,7 +36,7 @@ import { loginCodex, startCodexLogin } from './codex-auth.js';
 import { isRemoteSession, openBrowser, PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
 import { providerOf, canServeProvider } from './provider.js';
 import { syncAccountsFromDisk } from './sync-accounts.js';
-import { mergeAccountsForSave, syncRefreshedTokens, applyRefreshedTokens, pendingRotation, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
+import { mergeAccountsForSave, syncRefreshedTokens, createTokenPersistence, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
 import { ensureAccountIds } from './account-id.js';
 import * as alias from './alias.js';
 import { ensureCerts, mitmHosts, caCertPath } from './mitm.js';
@@ -604,79 +604,23 @@ async function serverCommand() {
   // Persist refreshed tokens back to config (re-read from disk to avoid clobbering
   // accounts added externally, e.g. by `teamclaude import` while server is running).
   // Upstream has already invalidated the old refresh token, so a rotation is
-  // saved before the account uses it (the persister below, persist before
-  // publish), and a write that fails (an I/O error) is retried with the latest
-  // tokens per account instead of being dropped. Each pending write carries the
-  // credential baseline it may replace (pendingRotation): a row holding anything
-  // else was signed in or imported again meanwhile and is left alone.
-  /** @typedef {import('./account-pairing.js').PendingRotation} PendingRotation */
-  const tokenWriter = createRetryingWriter((/** @type {any} */ account, /** @type {PendingRotation} */ pending) => {
-    /** @type {'committed'|'committed-unlocked'|'superseded'} */
-    let outcome = 'superseded';
-    return atomicConfigUpdate((diskConfig, { locked }) => {
-      // Pick up any new accounts from disk so the running fleet serves them
-      // (only add, don't refresh credentials — we're about to write the authoritative tokens)
-      const removed = removedAccountIds(config);
-      for (const diskAcct of diskConfig.accounts) {
-        // A row the TUI is in the middle of removing is not a new account (#422).
-        if (diskAcct?.id && removed.has(diskAcct.id)) continue;
-        const known = config.accounts.some(a => sameIdentity(a, diskAcct));
-        if (!known) {
-          // Same object into both lists, so the account carries its entry's id;
-          // ensureAccountIds first, in case the entry brought in one this list
-          // already uses. See the matching add in sync-accounts.js.
-          config.accounts.push(diskAcct);
-          ensureAccountIds(config.accounts);
-          accountManager.addAccount(diskAcct);
-        }
-      }
-      // By entry id only — the index may have shifted, and identity is not
-      // one-to-one (see findConfigAccount). No row: nothing is written.
-      const cfgIdx = findConfigAccount(diskConfig, account);
-      if (cfgIdx < 0) {
-        // Said out loud: the account keeps serving on the new token, so nothing
-        // else shows that the file still holds the old one until a restart
-        // fails on it.
-        console.error(`[TeamClaude] Refreshed token for "${safeLine(account.name, 64)}" not saved: no row in ${getConfigPath()} carries its entry id`);
-        return SKIP_WRITE;
-      }
-      if (!applyRefreshedTokens(diskConfig.accounts[cfgIdx], pending)) {
-        console.error(`[TeamClaude] Refreshed token for "${safeLine(account.name, 64)}" not saved: its row in ${getConfigPath()} now holds a different credential (signed in or imported again?), which is kept`);
-        return SKIP_WRITE;
-      }
-      outcome = locked ? 'committed' : 'committed-unlocked';
-    }).then(() => outcome);
-  }, {
-    describe: (/** @type {any} */ account) => `refreshed token of "${safeLine(account.name, 64)}"`,
-    // An account removed from the fleet has no row left to write to.
-    keep: (/** @type {any} */ account) => accountManager.accounts.includes(account),
-  });
-  /** The pending write for a new rotation of `account`, from its in-memory row.
-   * @param {any} account @param {Record<string, any>} tokens */
-  const rotationOf = (account, tokens) => {
-    const rowIdx = configIndexFor(config.accounts, accountManager.accounts, account.index);
-    const row = rowIdx >= 0 ? config.accounts[rowIdx] : null;
-    return (/** @type {PendingRotation|undefined} */ pending) => pendingRotation(pending, row, tokens);
-  };
-  accountManager.setTokenPersister((account, tokens) => tokenWriter.writeAndReport(account, rotationOf(account, tokens)));
+  // saved before the account uses it (persist before publish), a write that
+  // fails is retried with the latest tokens instead of being dropped, and a row
+  // holding another credential is never overwritten (createTokenPersistence).
+  const tokenPersistence = createTokenPersistence({ accountManager, config, reload: () => doReload() });
+  const tokenWriter = tokenPersistence.writer;
+  accountManager.setTokenPersister((account, tokens, info) => tokenPersistence.persist(account, tokens, info));
   // A rotation dropped because the file holds another credential: take the file's.
-  accountManager.onTokenSuperseded(() => {
-    setImmediate(() => { doReload().catch((/** @type {any} */ err) => console.error(`[TeamClaude] Reload after a superseded refresh failed: ${err.message}`)); });
-  });
+  accountManager.onTokenSuperseded((account) => tokenPersistence.superseded(account));
   accountManager.onTokenRefresh((idx, newTokens, info) => {
-    const account = accountManager.accounts[idx];
-    if (!account) return;
-    // Before syncRefreshedTokens moves it on: the baseline a save of these may replace.
-    const rotation = info ? null : rotationOf(account, newTokens);
-    // Keep config.accounts in sync so the TUI save does not clobber fresh tokens.
-    // A -1 means no config entry pairs with this account and the in-memory copy
-    // keeps what it had; the disk write below is unaffected either way, since it
-    // resolves its own row through findConfigAccount rather than this pairing.
-    syncRefreshedTokens(config.accounts, accountManager.accounts, idx, newTokens);
-    // A rotation the persister holds is saved (or being saved) already; tokens
+    if (!accountManager.accounts[idx]) return;
+    // A rotation the persister holds is saved (or being saved) already: keep
+    // config.accounts in sync, so a TUI save does not clobber it. Tokens
     // installed any other way (updateAccountTokens: a reload, the store) are
-    // saved here.
-    if (rotation) tokenWriter.write(account, rotation);
+    // synced and saved here. A -1 pairing leaves the in-memory list as it was;
+    // the disk write resolves its own row by entry id.
+    if (info) syncRefreshedTokens(config.accounts, accountManager.accounts, idx, newTokens);
+    else tokenPersistence.installed(idx, newTokens);
     // And to the credential store, when signed in. Not awaited: the disk
     // write above is the one that must land; the store follows.
     credentialSync.onLocalTokens(idx, newTokens).catch(() => {});
@@ -1397,10 +1341,12 @@ async function serverCommand() {
     }
     // The requests that finished while draining moved quota and usage
     // counters after the save above, and the periodic save is already off.
-    await within(persistQuotaState());
+    // These two get at least a second even when the barrier spent the budget:
+    // a hung grant must not cost the quota counters or leave a .tmp behind.
+    await within(persistQuotaState(), Math.max(1_000, remaining()));
     // The local oxinfer instance goes with the server that started it, once
     // the requests it was serving have finished.
-    await within(localAI.stop().catch(() => {}));
+    await within(localAI.stop().catch(() => {}), Math.max(1_000, remaining()));
     closeUsageStore(usageStore);
     // A last attempt after the async cleanup above, which a pending write may
     // have overlapped; then whatever is still unsaved is named.
