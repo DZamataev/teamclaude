@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
+import { spawnServer } from '../test-helpers/spawn-server.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -31,8 +32,12 @@ async function writeConfig({ port = 3, apiKey = 'shared-secret', clientKeys = []
 const CLI_TIMEOUT_MS = 120_000;
 
 function runCli(configPath, cliArgs) {
+  const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
+  // A spawned child inherits the shell's proxy variables; they must not turn a
+  // localhost reload or status read into a tunnel (test/README.md).
+  for (const key of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(key)) delete env[key];
   const child = spawn(process.execPath, [cliPath, ...cliArgs], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '';
@@ -52,17 +57,59 @@ async function readProxy(configPath) {
   return JSON.parse(await readFile(configPath, 'utf8')).proxy;
 }
 
-test('client add generates, stores, and prints a new 256-bit key', async () => {
+function printedKey(stdout) {
+  return /Key \(shown once\): (tc-[A-Za-z0-9_-]{43})\b/.exec(stdout)?.[1];
+}
+
+async function listen(server) {
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+}
+
+async function withStatus(body, fn) {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  });
+  const port = await listen(server);
+  try {
+    return await fn(port);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+test('client add writes the exact entry, defaults to inference, and prints the key once', async () => {
   const configPath = await writeConfig();
   const res = await runCli(configPath, ['client', 'add', 'mbp']);
 
   assert.equal(res.code, 0, res.stderr);
-  const printed = /Key: (tc-[A-Za-z0-9_-]{43})\b/.exec(res.stdout)?.[1];
+  const printed = printedKey(res.stdout);
   assert.ok(printed, `generated key not printed:\n${res.stdout}`);
   const proxy = await readProxy(configPath);
-  assert.deepEqual(proxy.clientKeys, [{ name: 'mbp', key: printed }]);
+  assert.equal(proxy.clientKeys.length, 1);
+  const entry = proxy.clientKeys[0];
+  assert.deepEqual(Object.keys(entry), ['name', 'key', 'scope', 'createdAt']);
+  assert.equal(entry.name, 'mbp');
+  assert.equal(entry.key, printed);
+  assert.equal(entry.scope, 'inference');
+  assert.ok(!Number.isNaN(Date.parse(entry.createdAt)));
+  assert.equal(new Date(entry.createdAt).toISOString(), entry.createdAt, 'ISO-8601 UTC');
   assert.equal(proxy.apiKey, 'shared-secret');
+  assert.doesNotMatch(res.stdout + res.stderr, /Key: /, 'the old bare Key: line is gone');
   assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+});
+
+test('client add stores explicit scope, weeklyUsd and note', async () => {
+  const configPath = await writeConfig();
+  const res = await runCli(configPath, [
+    'client', 'add', ' ops ', '--scope', 'full', '--weekly-usd', '25.50', '--note', 'build box',
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const [entry] = (await readProxy(configPath)).clientKeys;
+  assert.equal(entry.name, 'ops');
+  assert.equal(entry.scope, 'full');
+  assert.equal(entry.weeklyUsd, 25.5);
+  assert.equal(entry.note, 'build box');
 });
 
 test('client add refuses a duplicate normalized name without rewriting the config', async () => {
@@ -70,50 +117,64 @@ test('client add refuses a duplicate normalized name without rewriting the confi
   const before = await readFile(configPath, 'utf8');
   const res = await runCli(configPath, ['client', 'add', ' mbp ']);
 
-  assert.equal(res.code, 1);
+  assert.equal(res.code, 2);
   assert.match(res.stderr, /already exists/i);
   assert.doesNotMatch(res.stdout + res.stderr, /existing-client-secret/);
   assert.equal(await readFile(configPath, 'utf8'), before);
 });
 
-test('client add rejects empty and control-character names without touching the config', async () => {
+test('client add refuses invalid names, scopes, limits and notes with exit 2', async () => {
   const configPath = await writeConfig();
   const before = await readFile(configPath, 'utf8');
-  for (const name of ['   ', 'bad\nname']) {
-    const res = await runCli(configPath, ['client', 'add', name]);
-    assert.equal(res.code, 1, `${JSON.stringify(name)}: ${res.stderr}`);
-    assert.match(res.stderr, /valid client name/i);
+  const cases = [
+    { argv: ['client', 'add', '   '], pattern: /valid client name/i },
+    { argv: ['client', 'add', 'bad\nname'], pattern: /valid client name/i },
+    { argv: ['client', 'add', 'a', '--scope', 'bogus'], pattern: /--scope takes full or inference/ },
+    { argv: ['client', 'add', 'a', '--weekly-usd', '0'], pattern: /--weekly-usd/ },
+    { argv: ['client', 'add', 'a', '--weekly-usd', '0.001'], pattern: /--weekly-usd/ },
+    { argv: ['client', 'add', 'a', '--weekly-usd', '9000000000.01'], pattern: /--weekly-usd/ },
+    { argv: ['client', 'add', 'a', '--weekly-usd', 'abc'], pattern: /--weekly-usd/ },
+    { argv: ['client', 'add', 'a', '--weekly-usd', '1e3'], pattern: /--weekly-usd/ },
+    { argv: ['client', 'add', 'a', '--note', 'x'.repeat(121)], pattern: /--note/ },
+    { argv: ['client', 'add', 'a', '--note', 'bell\u0007'], pattern: /--note/ },
+    { argv: ['client', 'add', 'a', '--bogus'], pattern: /Unknown option --bogus/ },
+    { argv: ['client', 'add', 'a', 'extra'], pattern: /Usage: teamclaude client/ },
+  ];
+  for (const { argv, pattern } of cases) {
+    const res = await runCli(configPath, argv);
+    assert.equal(res.code, 2, `${argv.join(' ')}: ${res.stderr}`);
+    assert.match(res.stderr, pattern, argv.join(' '));
   }
   assert.equal(await readFile(configPath, 'utf8'), before);
 });
 
-test('client list masks keys by default and reveals them only with --show-keys', async () => {
+test('client list prints the documented columns and masks keys', async () => {
   const secret = 'tc-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef';
   const configPath = await writeConfig({ clientKeys: [
     { name: 'shared_api_key', key: 'shared-secret' },
-    { name: 'mbp', key: secret },
+    { name: 'mbp', key: secret, scope: 'full', weeklyUsd: 5, createdAt: '2026-01-02T03:04:05.000Z' },
   ] });
 
-  const masked = await runCli(configPath, ['client', 'list']);
-  assert.equal(masked.code, 0, masked.stderr);
-  assert.match(masked.stdout, /shared_api_key/);
-  assert.match(masked.stdout, /shared apiKey/);
-  assert.match(masked.stdout, /mbp/);
-  assert.doesNotMatch(masked.stdout, new RegExp(secret));
-
-  const shown = await runCli(configPath, ['client', 'list', '--show-keys']);
-  assert.equal(shown.code, 0, shown.stderr);
-  assert.match(shown.stdout, new RegExp(secret));
-  assert.match(shown.stdout, /shared-secret/);
+  const listed = await runCli(configPath, ['client', 'list']);
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.match(listed.stdout, /NAME\s+KEY\s+SCOPE\s+WEEKLY_USD\s+SPENT_THIS_WEEK\s+LAST_USED\s+CREATED/);
+  assert.match(listed.stdout, /shared_api_key/);
+  assert.match(listed.stdout, /full/, 'an entry without a scope reads full');
+  assert.match(listed.stdout, /mbp/);
+  assert.match(listed.stdout, /tc-01…cdef/);
+  assert.doesNotMatch(listed.stdout, new RegExp(secret));
+  assert.match(listed.stdout, /\$5\.00/);
+  assert.match(listed.stdout, /2026-01-02T03:04:05\.000Z/);
+  assert.match(listed.stdout, /Spend resets at server restart unless proxy\.usageHistory is on\./);
 });
 
-test('client list never reveals a short key through its default mask', async () => {
-  const configPath = await writeConfig({ clientKeys: [{ name: 'legacy', key: 'abcdefghi' }] });
-  const res = await runCli(configPath, ['client', 'list']);
+test('client list --show-keys is removed and says how to rotate', async () => {
+  const configPath = await writeConfig({ clientKeys: [{ name: 'mbp', key: 'tc-long-enough-secret' }] });
+  const res = await runCli(configPath, ['client', 'list', '--show-keys']);
 
-  assert.equal(res.code, 0, res.stderr);
-  assert.doesNotMatch(res.stdout, /abcdefghi/);
-  assert.match(res.stdout, /legacy/);
+  assert.equal(res.code, 2);
+  assert.match(res.stderr, /Keys are shown once; use: teamclaude client rotate <name>/);
+  assert.doesNotMatch(res.stdout + res.stderr, /tc-long-enough-secret/);
 });
 
 test('client list safely shows and remove revokes a legacy control-character name', async () => {
@@ -129,6 +190,177 @@ test('client list safely shows and remove revokes a legacy control-character nam
   assert.equal(removed.code, 0, removed.stderr);
   assert.deepEqual((await readProxy(configPath)).clientKeys, []);
   assert.doesNotMatch(removed.stdout + removed.stderr, /legacy\nname/);
+});
+
+test('client list --json reports spend and last use from a reachable server', async () => {
+  const configPath = await writeConfig({ clientKeys: [
+    { name: 'agent', key: 'tc-agent-key-long-enough', scope: 'inference', weeklyUsd: 5, note: 'nightly' },
+    { name: 'plain', key: 'tc-plain-key-long-enough' },
+  ] });
+  await withStatus({
+    clientLimits: [{ name: 'agent', weeklyUsd: 5, spentUsd: 1.23, remainingUsd: 3.77, resetsAt: '2026-12-14T00:00:00.000Z' }],
+    clients: { agent: { lastUsed: '2026-12-12T09:00:00.000Z' } },
+  }, async port => {
+    const config = JSON.parse(await readFile(configPath, 'utf8'));
+    config.proxy.port = port;
+    await writeFile(configPath, JSON.stringify(config));
+    const res = await runCli(configPath, ['client', 'list', '--json']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.deepEqual(JSON.parse(res.stdout), [
+      {
+        name: 'agent',
+        keyMasked: 'tc-ag…ough',
+        scope: 'inference',
+        weeklyUsd: 5,
+        spentUsd: 1.23,
+        lastUsed: '2026-12-12T09:00:00.000Z',
+        createdAt: null,
+        note: 'nightly',
+      },
+      {
+        name: 'plain',
+        keyMasked: 'tc-pl…ough',
+        scope: 'full',
+        weeklyUsd: null,
+        spentUsd: null,
+        lastUsed: null,
+        createdAt: null,
+        note: null,
+      },
+    ]);
+  });
+});
+
+test('client list with no server shows ? for unknown values and — for no limit', async () => {
+  const configPath = await writeConfig({ clientKeys: [
+    { name: 'agent', key: 'tc-agent-key-long-enough', scope: 'inference', weeklyUsd: 5 },
+    { name: 'plain', key: 'tc-plain-key-long-enough' },
+  ] });
+  const table = await runCli(configPath, ['client', 'list']);
+  assert.equal(table.code, 0, table.stderr);
+  assert.match(table.stdout, /agent\s+tc-ag…ough\s+inference\s+\$5\.00\s+\?\s+\?/);
+  assert.match(table.stdout, /plain\s+tc-pl…ough\s+full\s+—\s+—\s+\?/);
+
+  const json = await runCli(configPath, ['client', 'list', '--json']);
+  assert.equal(json.code, 0, json.stderr);
+  const rows = JSON.parse(json.stdout);
+  assert.equal(rows[0].spentUsd, null);
+  assert.equal(rows[0].lastUsed, null);
+  assert.equal(rows[1].spentUsd, null);
+});
+
+test('client rotate replaces the key, keeps every other field and reloads a running server', async t => {
+  const server = await spawnServer({
+    config: () => ({
+      proxy: { apiKey: 'shared-secret' },
+      upstream: 'http://127.0.0.1:9',
+      upstreamProxy: false,
+      accounts: [{ name: 'api', type: 'apikey', apiKey: 'k1' }],
+    }),
+    signal: t.signal,
+  });
+  t.after(() => server.stop());
+
+  const added = await runCli(server.configPath, ['client', 'add', 'agent', '--scope', 'full', '--note', 'ops']);
+  assert.equal(added.code, 0, added.stderr);
+  const oldKey = printedKey(added.stdout);
+  assert.ok(oldKey);
+  const before = (await readProxy(server.configPath)).clientKeys[0];
+  assert.equal(before.key, oldKey);
+  const oldRes = await fetch(`http://127.0.0.1:${server.port}/teamclaude/status`, { headers: { 'x-api-key': oldKey, 'x-forwarded-for': '203.0.113.7' } });
+  assert.equal(oldRes.status, 200);
+  await oldRes.arrayBuffer();
+
+  const rotated = await runCli(server.configPath, ['client', 'rotate', 'agent']);
+  assert.equal(rotated.code, 0, rotated.stderr);
+  const newKey = printedKey(rotated.stdout);
+  assert.ok(newKey);
+  const after = (await readProxy(server.configPath)).clientKeys[0];
+  assert.equal(after.name, 'agent');
+  assert.equal(after.key, newKey);
+  assert.equal(after.scope, 'full');
+  assert.equal(after.note, 'ops');
+  assert.equal(after.createdAt, before.createdAt);
+  assert.ok(!Number.isNaN(Date.parse(after.rotatedAt)));
+
+  const rejected = await fetch(`http://127.0.0.1:${server.port}/teamclaude/status`, { headers: { 'x-api-key': oldKey, 'x-forwarded-for': '203.0.113.7' } });
+  assert.equal(rejected.status, 401);
+  await rejected.arrayBuffer();
+  const accepted = await fetch(`http://127.0.0.1:${server.port}/teamclaude/status`, { headers: { 'x-api-key': newKey, 'x-forwarded-for': '203.0.113.7' } });
+  assert.equal(accepted.status, 200);
+  await accepted.arrayBuffer();
+});
+
+test('client rotate and set need exactly one entry and never touch the config otherwise', async () => {
+  const configPath = await writeConfig({ clientKeys: [
+    { name: 'dup', key: 'dup-1' },
+    { name: ' dup ', key: 'dup-2' },
+    { name: 'only', key: 'only-key' },
+  ] });
+  const before = await readFile(configPath, 'utf8');
+  for (const argv of [
+    ['client', 'rotate', 'missing'],
+    ['client', 'rotate', 'dup'],
+    ['client', 'set', 'missing', '--scope', 'full'],
+    ['client', 'set', 'dup', '--scope', 'full'],
+  ]) {
+    const res = await runCli(configPath, argv);
+    assert.equal(res.code, 2, `${argv.join(' ')}: ${res.stderr}`);
+    assert.match(res.stderr, /Unknown client|ambiguous/);
+  }
+  assert.equal(await readFile(configPath, 'utf8'), before);
+});
+
+test('client rotate refuses a key shared with proxy.apiKey or another entry', async () => {
+  for (const clientKeys of [
+    [{ name: 'shared', key: 'shared-secret' }, { name: 'other', key: 'other-key' }],
+    [{ name: 'laptop', key: 'same-key' }, { name: 'desktop', key: 'same-key' }],
+  ]) {
+    const configPath = await writeConfig({ clientKeys });
+    const before = await readFile(configPath, 'utf8');
+    const res = await runCli(configPath, ['client', 'rotate', clientKeys[0].name]);
+    assert.equal(res.code, 2, res.stderr);
+    assert.match(res.stderr, /would (?:remain valid|leave that shared key valid)/);
+    assert.equal(await readFile(configPath, 'utf8'), before);
+  }
+});
+
+test('client set --no-limit and --no-note remove those fields in place', async () => {
+  const configPath = await writeConfig({ clientKeys: [
+    { name: 'agent', key: 'agent-key', scope: 'full', weeklyUsd: 5, note: 'old', createdAt: '2026-01-01T00:00:00.000Z' },
+  ] });
+  const res = await runCli(configPath, ['client', 'set', 'agent', '--no-limit', '--no-note', '--scope', 'inference']);
+
+  assert.equal(res.code, 0, res.stderr);
+  const [entry] = (await readProxy(configPath)).clientKeys;
+  assert.deepEqual(entry, {
+    name: 'agent',
+    key: 'agent-key',
+    scope: 'inference',
+    createdAt: '2026-01-01T00:00:00.000Z',
+  });
+});
+
+test('client set replaces the limit and note and rejects conflicting flags', async () => {
+  const configPath = await writeConfig({ clientKeys: [
+    { name: 'agent', key: 'agent-key', weeklyUsd: 5, note: 'old' },
+  ] });
+  const set = await runCli(configPath, ['client', 'set', 'agent', '--weekly-usd', '12.75', '--note', 'new']);
+  assert.equal(set.code, 0, set.stderr);
+  const [entry] = (await readProxy(configPath)).clientKeys;
+  assert.equal(entry.weeklyUsd, 12.75);
+  assert.equal(entry.note, 'new');
+
+  const before = await readFile(configPath, 'utf8');
+  for (const argv of [
+    ['client', 'set', 'agent'],
+    ['client', 'set', 'agent', '--weekly-usd', '1', '--no-limit'],
+    ['client', 'set', 'agent', '--note', 'x', '--no-note'],
+  ]) {
+    const res = await runCli(configPath, argv);
+    assert.equal(res.code, 2, `${argv.join(' ')}: ${res.stderr}`);
+  }
+  assert.equal(await readFile(configPath, 'utf8'), before);
 });
 
 test('client remove revokes every key for the exact normalized name', async () => {
@@ -152,7 +384,7 @@ test('client remove refuses a key that is still accepted as proxy.apiKey', async
   const before = await readFile(configPath, 'utf8');
   const res = await runCli(configPath, ['client', 'remove', 'shared_api_key']);
 
-  assert.equal(res.code, 1);
+  assert.equal(res.code, 2);
   assert.match(res.stderr, /proxy\.apiKey/);
   assert.match(res.stderr, /would remain valid/i);
   assert.equal(await readFile(configPath, 'utf8'), before);
@@ -171,7 +403,7 @@ test('client remove refuses a key another client still holds', async () => {
   const before = await readFile(configPath, 'utf8');
   const res = await runCli(configPath, ['client', 'remove', 'laptop']);
 
-  assert.equal(res.code, 1);
+  assert.equal(res.code, 2);
   assert.match(res.stderr, /shares its key with "desktop"/);
   assert.match(res.stderr, /would remain valid/i);
   assert.equal(await readFile(configPath, 'utf8'), before, 'the config is untouched');
@@ -193,7 +425,7 @@ test('client remove still revokes a key no one else holds', async () => {
 // Entries carry upstream's per-key fields (scope, weeklyUsd, and whatever
 // comes next); a mutation of one client must leave every other entry whole.
 test('client add and remove keep the other entries\' scope and weeklyUsd', async () => {
-  const scoped = { name: 'agent', key: 'agent-key', scope: 'inference', weeklyUsd: 25 };
+  const scoped = { name: 'agent', key: 'agent-key', scope: 'inference', weeklyUsd: 25, note: 'kept verbatim' };
   const capped = { name: 'ci', key: 'ci-key', weeklyUsd: 5, note: 'kept verbatim' };
   const configPath = await writeConfig({ clientKeys: [scoped, capped, { name: 'old', key: 'old-key' }] });
 
@@ -323,6 +555,7 @@ test('a failed keyless reload that is not a refusal is not blamed on the key', a
   const res = await runCli(configPath, ['client', 'add', 'new-client']);
   assert.equal(res.code, 1);
   assert.match(res.stderr, /not reloaded: reload crashed/);
+  assert.match(res.stderr, /old keys and settings/);
   assert.doesNotMatch(res.stderr, /control plane/);
 });
 
@@ -363,6 +596,24 @@ test('client mutation reports a running server reload failure', async t => {
   assert.match(res.stderr, /saved/i);
 });
 
+test('a failed rotate says the old key stays accepted', async t => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(500, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'reload rejected' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const configPath = await writeConfig({
+    port: server.address().port,
+    clientKeys: [{ name: 'agent', key: 'old-key' }],
+  });
+
+  const res = await runCli(configPath, ['client', 'rotate', 'agent']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /saved/i);
+  assert.match(res.stderr, /old key stays accepted until then/);
+});
+
 test('concurrent client adds preserve every successful mutation', async () => {
   const configPath = await writeConfig();
   // Enough writers to contend for the lock several times over, few enough to
@@ -389,7 +640,7 @@ test('client command rejects unknown forms with usage', async () => {
     ['client', 'remove'],
   ]) {
     const res = await runCli(configPath, argv);
-    assert.equal(res.code, 1, `${argv.join(' ')}: ${res.stderr}`);
+    assert.equal(res.code, 2, `${argv.join(' ')}: ${res.stderr}`);
     assert.match(res.stderr, /Usage: teamclaude client/);
   }
 });
@@ -398,7 +649,7 @@ test('top-level help documents client key management', async () => {
   const configPath = await writeConfig();
   const res = await runCli(configPath, ['help']);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /client <sub>\s+Manage per-client proxy keys: add \| list \| remove/);
+  assert.match(res.stdout, /client <sub>\s+Manage per-client proxy keys: add \| list \| rotate \| set \| remove/);
 });
 
 // A config that lists clients whose entries are unusable — an empty key, a
@@ -410,6 +661,9 @@ test('client list distinguishes no entries from no USABLE entries', async () => 
   const emptyRes = await runCli(empty, ['client', 'list']);
   assert.equal(emptyRes.code, 0, emptyRes.stderr);
   assert.match(emptyRes.stdout, /No client keys configured\./);
+  const emptyJson = await runCli(empty, ['client', 'list', '--json']);
+  assert.equal(emptyJson.code, 0, emptyJson.stderr);
+  assert.deepEqual(JSON.parse(emptyJson.stdout), []);
 
   const malformed = await writeConfig({ clientKeys: [
     { name: 'alice', key: '' },

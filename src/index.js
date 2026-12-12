@@ -3,7 +3,6 @@
 import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream, existsSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
 import net from 'node:net';
 import { join } from 'node:path';
 import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
@@ -11,7 +10,7 @@ import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting, settleTokensForShutdown } from './account-manager.js';
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
-import { createProxyServer, NO_USAGE_STORE, reloadedHeaderFlags, resolveAccountPin, resolveClientAuth, SESSION_ID_SHAPE } from './server.js';
+import { createProxyServer, NO_USAGE_STORE, reloadedHeaderFlags, resolveAccountPin, SESSION_ID_SHAPE } from './server.js';
 import { openUsageStore, startTicks, closeUsageStore } from './usage/db.js';
 import { createDrainState, resolveDrainTimeoutSeconds } from './drain.js';
 import { compactBeforeSwitchStatus } from './compact-before-switch.js';
@@ -69,6 +68,7 @@ import { serviceKind, installService, uninstallService, serviceStatus, renderSer
 import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP } from './terminal-title.js';
 import { getUpstreamProxy, describeProxy, describeSelfProxy, localListener, isSelfProxy } from './upstream-proxy.js';
 import { runDeployCli } from './deploy/cli.js';
+import { clientCommand } from './cli-client.js';
 import { parseRoutingUrl, routingToUrl, describeRouting, checkRouting } from './account-routing.js';
 import { proxyFetch } from './upstream-fetch.js';
 import { upstreamFor, applyAuthHeaders, providerForHost } from './provider.js';
@@ -222,12 +222,6 @@ const CALLBACK_USAGE = [
   '       teamclaude callback logout                            Revoke the session and forget it',
 ].join('\n');
 
-const CLIENT_USAGE = [
-  'Usage: teamclaude client add <name>',
-  '       teamclaude client list [--show-keys]',
-  '       teamclaude client remove <name>',
-].join('\n');
-
 const args = process.argv.slice(2);
 const command = args[0];
 
@@ -271,7 +265,7 @@ switch (command) {
     process.exit(0);
     break;
   case 'client':
-    await clientCommand();
+    await clientCommand(args.slice(1), { notifyRunningServer });
     process.exit(0);
     break;
   case 'switch':
@@ -2570,198 +2564,6 @@ async function stopHookCommand() {
   }
 }
 
-// ── accounts ────────────────────────────────────────────────
-
-async function clientCommand() {
-  const subcommand = args[1];
-  if (subcommand === 'list') {
-    if (args.length > 3 || (args[2] && args[2] !== '--show-keys')) clientUsageError();
-    const config = await loadOrCreateConfig();
-    const entries = usableConfiguredClients(config.proxy?.clientKeys);
-    if (!entries.length) {
-      // Said plainly when the config HAS entries but none of them are usable:
-      // an empty key, a non-string, a blank name. The server ignores those
-      // too, so an operator reading "none configured" over a config file
-      // that visibly lists clients would go looking in the wrong place.
-      const present = Array.isArray(config.proxy?.clientKeys) ? config.proxy.clientKeys.length : 0;
-      console.log(present
-        ? `No usable client keys configured (${present} malformed ${present === 1 ? 'entry' : 'entries'} ignored).`
-        : 'No client keys configured.');
-      return;
-    }
-    const showKeys = args[2] === '--show-keys';
-    for (const entry of entries) {
-      const key = showKeys ? entry.key : maskClientKey(entry.key);
-      const shared = entry.key === config.proxy?.apiKey ? '  (shared apiKey)' : '';
-      console.log(`  ${sanitizeText(entry.name).padEnd(20)} ${key}${shared}`);
-    }
-    return;
-  }
-
-  if (subcommand === 'add') {
-    if (args.length !== 3) clientUsageError();
-    const name = normalizeClientName(args[2]);
-    if (!name) clientUsageError('Expected a valid client name without control characters.');
-    let key;
-    let config;
-    /** @type {string|null} */
-    let reloadKey = '';
-    try {
-      config = await atomicConfigUpdate((/** @type {any} */ disk) => {
-        disk.proxy ||= {};
-        reloadKey = reloadCredential(disk);
-        /** @type {any[]} */
-        const entries = Array.isArray(disk.proxy.clientKeys) ? disk.proxy.clientKeys : [];
-        if (entries.some(entry => normalizeClientName(entry?.name) === name)) {
-          throw clientCommandError(`Client "${name}" already exists.`);
-        }
-        const existingKeys = new Set(entries.map(entry => entry?.key).filter(Boolean));
-        do key = `tc-${randomBytes(32).toString('base64url')}`;
-        while (existingKeys.has(key) || key === disk.proxy.apiKey);
-        disk.proxy.clientKeys = [...entries, { name, key }];
-      });
-    } catch (/** @type {any} */ err) {
-      if (err?.clientCommand) clientUsageError(err.message);
-      throw err;
-    }
-    console.log(`Added client "${name}".`);
-    console.log(`Key: ${key}`);
-    await notifyClientMutation(config, reloadKey);
-    return;
-  }
-
-  if (subcommand === 'remove') {
-    if (args.length !== 3) clientUsageError();
-    const name = configuredClientName(args[2]);
-    if (!name) clientUsageError('Expected a non-empty client name.');
-    let removed = 0;
-    let config;
-    /** @type {string|null} */
-    let reloadKey = '';
-    try {
-      config = await atomicConfigUpdate((/** @type {any} */ disk) => {
-        reloadKey = reloadCredential(disk);
-        /** @type {any[]} */
-        const entries = Array.isArray(disk.proxy?.clientKeys) ? disk.proxy.clientKeys : [];
-        const matches = entries.filter(entry => configuredClientName(entry?.name) === name);
-        if (!matches.length) throw clientCommandError(`Unknown client "${sanitizeText(name)}".`);
-        if (matches.some(entry => entry?.key === disk.proxy?.apiKey)) {
-          throw clientCommandError(`Client "${sanitizeText(name)}" uses proxy.apiKey; that key would remain valid and become unattributed. Rotate or remove proxy.apiKey first.`);
-        }
-        // The same reasoning one step further: a key this client shares with
-        // ANOTHER entry also survives the removal, so reporting a revocation
-        // would be just as untrue — the credential keeps working, merely
-        // attributed to the other name from now on. Refuse and say which name
-        // holds it, rather than leaving the operator believing a key they
-        // handed out has been withdrawn.
-        const survivors = entries.filter(entry => configuredClientName(entry?.name) !== name);
-        const shared = matches.find(entry => survivors.some(other => other?.key === entry?.key));
-        if (shared) {
-          const holder = survivors.find(other => other?.key === shared.key);
-          throw clientCommandError(`Client "${sanitizeText(name)}" shares its key with "${sanitizeText(configuredClientName(holder?.name))}"; that key would remain valid. Remove both, or rotate this client's key first.`);
-        }
-        removed = matches.length;
-        disk.proxy.clientKeys = survivors;
-      });
-    } catch (/** @type {any} */ err) {
-      if (err?.clientCommand) clientUsageError(err.message);
-      throw err;
-    }
-    console.log(`Removed ${removed} ${removed === 1 ? 'key' : 'keys'} for client "${sanitizeText(name)}".`);
-    await notifyClientMutation(config, reloadKey);
-    return;
-  }
-
-  clientUsageError();
-}
-
-/**
- * @param {unknown} entries  proxy.clientKeys as the file holds it
- * @returns {{ name: string, key: string, scope: unknown }[]}
- */
-function usableConfiguredClients(entries) {
-  if (!Array.isArray(entries)) return [];
-  return entries
-    .map((/** @type {any} */ entry) => ({ name: configuredClientName(entry?.name), key: entry?.key, scope: entry?.scope }))
-    .filter(/** @returns {entry is { name: string, key: string, scope: unknown }} */ (entry) => !!entry.name && typeof entry.key === 'string' && !!entry.key);
-}
-
-/** @param {unknown} value */
-function configuredClientName(value) {
-  if (typeof value !== 'string') return null;
-  return value.trim() || null;
-}
-
-/** @param {unknown} value */
-function normalizeClientName(value) {
-  if (typeof value !== 'string') return null;
-  const name = value.trim();
-  return name && !/\p{C}/u.test(name) ? name : null;
-}
-
-/** @param {string} key */
-function maskClientKey(key) {
-  if (key.length <= 12) return '*'.repeat(key.length);
-  return `${key.slice(0, 5)}…${key.slice(-4)}`;
-}
-
-/**
- * The key to authenticate POST /teamclaude/reload with, judged the way the
- * running server judges it (resolveClientAuth: a clientKeys entry wins over the
- * shared key and the first match wins), so a value that resolves to an
- * inference-scoped entry is never chosen, even when it is also proxy.apiKey.
- * '' when no key is configured (the gate is open); null when keys are
- * configured but none of them reaches the control plane.
- * @param {any} config
- * @returns {string|null}
- */
-function reloadCredential(config) {
-  const proxy = config.proxy;
-  if (resolveClientAuth(proxy, undefined).ok) return '';
-  const candidates = [proxy?.apiKey, ...usableConfiguredClients(proxy?.clientKeys).map(entry => entry.key)];
-  for (const key of candidates) {
-    if (typeof key !== 'string' || !key) continue;
-    const auth = resolveClientAuth(proxy, key);
-    if (auth.ok && auth.scope !== 'inference') return key;
-  }
-  return null;
-}
-
-/**
- * @param {any} config
- * @param {string|null} apiKey  reloadCredential's answer
- */
-async function notifyClientMutation(config, apiKey) {
-  try {
-    // With no full key the request goes keyless: a server that trusts loopback
-    // (the default) still takes it from this machine as the operator's.
-    await notifyRunningServer(config, { strict: true, apiKey: apiKey ?? '' });
-  } catch (/** @type {any} */ err) {
-    // Only an authentication or authorization answer is about the missing key;
-    // a 5xx, a timeout or a dropped connection is reported as what it is.
-    const refused = err?.status === 401 || err?.status === 403;
-    const why = apiKey === null && refused
-      ? `the server refused a keyless reload (${err.message}): no configured key may reach the control plane (proxy.apiKey is unset or itself a client key scoped to inference, and every client key is scoped to inference). Restart the server, or add a full-scope key`
-      : err.message;
-    console.error(`Client configuration was saved, but the running server was not reloaded: ${why}`);
-    process.exit(1);
-  }
-}
-
-/** @param {string} message */
-function clientCommandError(message) {
-  const error = /** @type {any} */ (new Error(message));
-  error.clientCommand = true;
-  return error;
-}
-
-/** @param {string|null} [message] */
-function clientUsageError(message = null) {
-  if (message) console.error(message);
-  console.error(CLIENT_USAGE);
-  process.exit(1);
-}
-
 async function accountsCommand() {
   // Both writes below pair rows by entry id against a fresh read of the file,
   // so a file written before ids existed needs its ids on disk first.
@@ -4049,7 +3851,7 @@ Commands:
                       renews ones about to expire and saves them: offline
                       maintenance, stop the server first; running it beside a
                       live server can race its renewals)
-  client <sub>        Manage per-client proxy keys: add | list | remove
+  client <sub>        Manage per-client proxy keys: add | list | rotate | set | remove
   switch [NAME]       Make the running server prefer one account (as 's' in the
                       TUI does); with no NAME, list accounts and mark the current
                       --session [ID] moves only that session ($CLAUDE_CODE_SESSION_ID
