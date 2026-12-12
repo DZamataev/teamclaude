@@ -16,7 +16,7 @@ const ACCT_SECRET = 'sk-ant-fleet-secret';
 
 const CONTROL_ROUTES = [
   ['GET', '/teamclaude/status'],
-  ['GET', '/teamclaude/quota'],
+  ['POST', '/teamclaude/quota'], // GET answers the aggregate: client-key-scope-quota.test.js
   ['POST', '/teamclaude/reload'],
   ['POST', '/teamclaude/switch', { account: 'acct' }],
   ['POST', '/teamclaude/probe'],
