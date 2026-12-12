@@ -107,8 +107,8 @@ test('a fresh lock whose pid is dead is broken', async () => {
 });
 
 test('a live lock held by another process delays the write until it is released', async () => {
-  // A budget no stall of this process can run out: the write below must be
-  // seen to wait for the release, never to give up on it.
+  // A budget far longer than the 100 ms the holder keeps the lock, and short
+  // enough that a failure costs seconds, not minutes.
   await withConfigDir(async ({ dir, cfg, path, lockPath }) => {
     // The other writer: takes the lock exactly as we do, holds it until told
     // to let go (a byte on stdin), and releases. Event-driven rather than
@@ -138,12 +138,14 @@ test('a live lock held by another process delays the write until it is released'
       await write;
     } finally {
       restore();
+      // A failed assertion must not leave the holder (and its lock) behind.
+      if (holder.exitCode === null) holder.kill('SIGKILL');
     }
     assert.deepEqual(warnings, [], 'the write went through on the release, not by giving up on the lock');
     assert.deepEqual(await readJson(path), { fresh: true });
     assert.equal(await exited, 0, 'the holder unlinked its own lock; nobody removed it from under it');
     assert.deepEqual(await readdir(dir), ['teamclaude.json']);
-  }, { lockWaitMs: 600_000 });
+  }, { lockWaitMs: 5_000 });
 });
 
 test('the lock is released after a success and after a throwing mutator', async () => {
@@ -357,7 +359,7 @@ test('a steal guard left by a crashed waiter does not block breaking a stale loc
     assert.deepEqual(warnings, [], 'recovered without bypassing the lock');
     assert.deepEqual(await readJson(path), { fresh: true });
     assert.deepEqual(await readdir(dir), ['teamclaude.json'], 'neither lock nor guard remains');
-  }, { lockWaitMs: 600_000 });
+  }, { lockWaitMs: 5_000 });
 });
 
 test('a stale lock that cannot be removed falls back to the wait budget instead of spinning', async () => {

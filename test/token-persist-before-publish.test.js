@@ -30,6 +30,8 @@ function manager({ refreshFn = async () => ({ ...NEW }), ...opts } = {}) {
 function scriptedPersister() {
   /** @type {any[]} */
   const calls = [];
+  /** @type {{ n: number, resolve: (call: any) => void }[]} */
+  const waiting = [];
   let gen = 0;
   const persister = (/** @type {any} */ account, /** @type {any} */ tokens, /** @type {any} */ info) => {
     /** @type {(o: string) => void} */ let first = () => {};
@@ -44,9 +46,17 @@ function scriptedPersister() {
       settleFinal: (/** @type {string} */ o) => { first(o); final(o); },
     };
     calls.push(call);
+    for (const w of waiting.splice(0)) {
+      if (calls.length >= w.n) w.resolve(calls[w.n - 1]);
+      else waiting.push(w);
+    }
     return { gen: call.gen, first: call.first, final: call.final };
   };
-  return { calls, persister };
+  /** Resolves with the n-th call (1-based) once it has been made: the persister's own signal. */
+  const call = (/** @type {number} */ n) => (calls.length >= n
+    ? Promise.resolve(calls[n - 1])
+    : new Promise((resolve) => waiting.push({ n, resolve })));
+  return { calls, persister, call };
 }
 
 /** console.log lines while `fn` runs. */
@@ -59,22 +69,17 @@ async function logged(fn) {
   return lines;
 }
 
-/** Wait until `predicate` holds, a microtask turn at a time (no clock). */
-async function until(predicate) {
-  for (let i = 0; i < 1000 && !predicate(); i++) await new Promise((r) => setImmediate(r));
-  assert.ok(predicate(), 'condition never reached');
-}
 
 test('a committed save publishes the pair, logs it persisted, and tells the listener it is saved', async () => {
   const m = manager();
-  const { calls, persister } = scriptedPersister();
+  const { calls, persister, call } = scriptedPersister();
   m.setTokenPersister(persister);
   /** @type {any[]} */
   const heard = [];
   m.onTokenRefresh((idx, tokens, info) => heard.push({ idx, tokens, info }));
   const lines = await logged(async () => {
     const done = m.ensureTokenFresh(0);
-    await until(() => calls.length === 1);
+    await call(1);
     assert.equal(calls[0].heldAtCall, 'rt-old', 'the save is asked for before the pair is published');
     assert.equal(calls[0].info.sent, 'rt-old');
     assert.equal(m.accounts[0].credential, 'at-old', 'nothing uses the new pair while it is being saved');
@@ -91,11 +96,11 @@ test('a committed save publishes the pair, logs it persisted, and tells the list
 
 test('a save written around a stuck lock holder is reported as such', async () => {
   const m = manager();
-  const { calls, persister } = scriptedPersister();
+  const { calls, persister, call } = scriptedPersister();
   m.setTokenPersister(persister);
   const lines = await logged(async () => {
     const done = m.ensureTokenFresh(0);
-    await until(() => calls.length === 1);
+    await call(1);
     calls[0].settleFinal('committed-unlocked');
     await done;
   });
@@ -105,14 +110,14 @@ test('a save written around a stuck lock holder is reported as such', async () =
 
 test('a first attempt that fails publishes for availability, pending; the marker clears when the save lands', async () => {
   const m = manager();
-  const { calls, persister } = scriptedPersister();
+  const { calls, persister, call } = scriptedPersister();
   m.setTokenPersister(persister);
   /** @type {any[]} */
   const heard = [];
   m.onTokenRefresh((_idx, _tokens, info) => heard.push(info));
   const lines = await logged(async () => {
     const done = m.ensureTokenFresh(0);
-    await until(() => calls.length === 1);
+    await call(1);
     calls[0].settleFirst('pending');
     await done;
     assert.equal(m.accounts[0].refreshToken, 'rt-new', 'published while the save is pending');
@@ -122,7 +127,9 @@ test('a first attempt that fails publishes for availability, pending; the marker
     assert.equal(m.accounts[0]._lastRefreshFailure, null);
     assert.equal(m.accounts[0].status, 'active');
     calls[0].settleFinal('committed');
-    await until(() => m.accounts[0]._persistPending == null);
+    // The manager's own reaction to `final` was registered first, so it has run.
+    await calls[0].final;
+    assert.equal(m.accounts[0]._persistPending, null);
   });
   assert.deepEqual(heard, [{ persisted: false }]);
   assert.ok(lines.includes('[TeamClaude] Token refreshed for account "a" (persistence pending)'), lines.join('\n'));
@@ -142,7 +149,7 @@ test('a first attempt slower than the publish wait publishes, pending', async ()
 
 test('a superseded save publishes nothing, tells no listener, and asks for a reload', async () => {
   const m = manager();
-  const { calls, persister } = scriptedPersister();
+  const { calls, persister, call } = scriptedPersister();
   m.setTokenPersister(persister);
   let heard = 0;
   m.onTokenRefresh(() => { heard += 1; });
@@ -151,7 +158,7 @@ test('a superseded save publishes nothing, tells no listener, and asks for a rel
   m.onTokenSuperseded((account) => superseded.push(account));
   const lines = await logged(async () => {
     const done = m.ensureTokenFresh(0);
-    await until(() => calls.length === 1);
+    await call(1);
     calls[0].settleFinal('superseded');
     await done;
   });
@@ -163,14 +170,14 @@ test('a superseded save publishes nothing, tells no listener, and asks for a rel
 
 test('tokens replaced during the save are not overwritten by the result, and no listener hears of it', async () => {
   const m = manager();
-  const { calls, persister } = scriptedPersister();
+  const { calls, persister, call } = scriptedPersister();
   m.setTokenPersister(persister);
   /** @type {any[]} */
   const heard = [];
   m.onTokenRefresh((_idx, tokens, info) => heard.push({ refreshToken: tokens.refreshToken, info }));
   const lines = await logged(async () => {
     const done = m.ensureTokenFresh(0);
-    await until(() => calls.length === 1);
+    await call(1);
     // A reload installs a sign-in made meanwhile.
     m.updateAccountTokens(0, { accessToken: 'at-signin', refreshToken: 'rt-signin', expiresAt: Date.now() + 3_600_000 });
     calls[0].settleFinal('committed');
@@ -186,14 +193,14 @@ test('an account removed during the save is not published to', async () => {
     { id: 'z-id', name: 'z', type: 'apikey', apiKey: 'sk-z' },
     { id: 'a-id', name: 'a', type: 'oauth', accessToken: 'at-old', refreshToken: 'rt-old', expiresAt: Date.now() - 1000 },
   ], 0.98, { refreshFn: async () => ({ ...NEW }) });
-  const { calls, persister } = scriptedPersister();
+  const { calls, persister, call } = scriptedPersister();
   m.setTokenPersister(persister);
   let heard = 0;
   m.onTokenRefresh(() => { heard += 1; });
   const account = m.accounts[1];
   await logged(async () => {
     const done = m.ensureTokenFresh(1);
-    await until(() => calls.length === 1);
+    await call(1);
     m.removeAccount(0); // renumbers: index 0 is now the refreshed account
     m.removeAccount(0);
     calls[0].settleFinal('committed');
@@ -207,18 +214,18 @@ test('while a save is pending, a routine renewal waits and a forced one goes ahe
   let grants = 0;
   // No floor on forced renewals: the token just minted is what a 401 here is about.
   const m = manager({ forcedRefreshFloorMs: 0, refreshFn: async () => { grants += 1; return { ...NEW, refreshToken: `rt-${grants}`, expiresAt: Date.now() + 60_000 }; } });
-  const { calls, persister } = scriptedPersister();
+  const { calls, persister, call } = scriptedPersister();
   m.setTokenPersister(persister);
   await logged(async () => {
     const done = m.ensureTokenFresh(0);
-    await until(() => calls.length === 1);
+    await call(1);
     calls[0].settleFirst('pending');
     await done;
     // A minute left: expiring soon, not expired.
     await m.ensureTokenFresh(0);
     assert.equal(grants, 1, 'no second rotation while the first is unsaved');
     const forced = m.ensureTokenFresh(0, true);
-    await until(() => calls.length === 2);
+    await call(2);
     assert.equal(grants, 2, 'a 401 still renews');
     calls[1].settleFirst('pending');
     await forced;
@@ -226,10 +233,11 @@ test('while a save is pending, a routine renewal waits and a forced one goes ahe
   // The marker is the newer generation's: the older one settling does not clear it.
   assert.equal(m.accounts[0]._persistPending?.gen, calls[1].gen);
   calls[0].settleFinal('coalesced');
-  await new Promise((r) => setImmediate(r));
+  await calls[0].final;
   assert.equal(m.accounts[0]._persistPending?.gen, calls[1].gen, 'cleared only by its own generation');
   calls[1].settleFinal('committed');
-  await until(() => m.accounts[0]._persistPending == null);
+  await calls[1].final;
+  assert.equal(m.accounts[0]._persistPending, null);
 });
 
 test('a generation replaced before it was written settles coalesced, and the newer carries its baseline', async () => {
@@ -299,6 +307,8 @@ test('after a committed rotation, a restart from the file clears a stale rejecti
   const m = manager();
   m.setTokenPersister((account, tokens, info) => writer.writeAndReport(account, (p) => pendingRotation(p, rotationBaseline(row, info.sent), tokens)));
   await logged(() => m.ensureTokenFresh(0));
+  // However slow the disk, the save has landed before the "restart" reads it.
+  await writer.idle();
 
   // Restart: the account is built from the file, and the state is restored onto it.
   const after = new AccountManager((await cfg.loadConfig()).accounts, 0.98);
@@ -344,6 +354,8 @@ const config = await loadConfig();
 const row = config.accounts[0];
 const m = new AccountManager(config.accounts, 0.98, {
   refreshFn: async () => ({ accessToken: 'at-new', refreshToken: 'rt-new', expiresAt: Date.now() + 3600000 }),
+  // A slow disk must not turn the committed case into a pending one.
+  tokenPublishWaitMs: 600000,
 });
 m.setTokenPersister((account, tokens, info) => writer.writeAndReport(account, (p) => pendingRotation(p, rotationBaseline(row, info.sent), tokens)));
 await m.ensureTokenFresh(0);
@@ -369,6 +381,8 @@ for (const failFirst of [false, true]) {
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (c) => { stderr += c; });
     const exited = new Promise((resolve) => child.on('exit', resolve));
+    // Whatever fails below, the child does not outlive the test.
+    t.after(() => { child.kill('SIGKILL'); });
     await new Promise((resolve, reject) => {
       child.stdout.on('data', (c) => { stdout += c; if (/^READY .*\n/m.test(stdout)) resolve(undefined); });
       child.on('exit', () => reject(new Error(`child exited early\n${stdout}\n${stderr}`)));
@@ -426,11 +440,34 @@ async function configFile(t, accounts) {
   return { path, read: async () => JSON.parse(await readFile(path, 'utf8')) };
 }
 
+/** Wait on the writer's own signal until nothing is pending, including a write
+ * that settling one save started (an adoption writes the adopted row back). */
+async function writerSettled(/** @type {any} */ writer) {
+  while (writer.pendingKeys().length > 0) await writer.idle();
+}
+
+/** A retry sleep the test releases: `parked()` resolves with the release of the
+ * next retry once the writer has gone to sleep for it (no clock involved). */
+function retryGate() {
+  /** @type {(() => void)[]} */
+  const parked = [];
+  /** @type {(() => void)|null} */
+  let notify = null;
+  return {
+    sleep: () => new Promise((resolve) => { parked.push(() => resolve(undefined)); notify?.(); notify = null; }),
+    async parked() {
+      while (!parked.length) await new Promise((resolve) => { notify = () => resolve(undefined); });
+      return /** @type {() => void} */ (parked.shift());
+    },
+  };
+}
+
 /** A server-shaped setup: in-memory config rows, a manager built from them, the persistence. */
 async function persistenceFor(rows, { reload = async () => {}, log = () => {}, writerOptions = {} } = {}) {
   const { createTokenPersistence } = await import('../src/account-pairing.js');
   const config = { accounts: rows.map(r => ({ ...r })) };
-  const am = new AccountManager(config.accounts, 0.98, { refreshFn: async () => ({ ...NEW }) });
+  // Outcomes decided by the save, never by a slow disk outlasting the publish wait.
+  const am = new AccountManager(config.accounts, 0.98, { refreshFn: async () => ({ ...NEW }), tokenPublishWaitMs: 600_000 });
   const persistence = createTokenPersistence({ accountManager: am, config, reload, log, writerOptions });
   am.setTokenPersister((account, tokens, info) => persistence.persist(account, tokens, info));
   am.onTokenSuperseded((account) => persistence.superseded(account));
@@ -447,7 +484,7 @@ test('tokens installed through the listener are saved over the row that holds th
   const file = await configFile(t, [OLD_ROW]);
   const { am, persistence } = await persistenceFor([OLD_ROW]);
   am.updateAccountTokens(0, { accessToken: 'at-S', refreshToken: 'rt-S', expiresAt: Date.now() + 3_600_000 });
-  await until(() => persistence.writer.pendingKeys().length === 0);
+  await writerSettled(persistence.writer);
   const row = (await file.read()).accounts[0];
   assert.equal(row.refreshToken, 'rt-S', 'the write landed');
   assert.equal(row.accessToken, 'at-S');
@@ -474,7 +511,7 @@ test('after a superseded save the account holds the disk row\'s credential, not 
   am.accounts[0].expiresAt = Date.now() - 1000; // due for renewal now
   await logged(() => am.ensureTokenFresh(0));
   // The adopted credential is written back onto its own row: let that settle.
-  await until(() => persistence.writer.pendingKeys().length === 0);
+  await writerSettled(persistence.writer);
   assert.equal(am.accounts[0].refreshToken, 'rt-signin');
   assert.equal(am.accounts[0].credential, 'at-signin');
   assert.equal(reloads, 0, 'taken by entry id, not through a reload');
@@ -487,25 +524,23 @@ test('no disk row for an account still in the fleet: published pending, said onc
   await configFile(t, [{ ...OLD_ROW, id: 'other-id', name: 'other' }]);
   /** @type {string[]} */
   const errors = [];
-  /** @type {(() => void)[]} */
-  const retries = [];
+  const gate = retryGate();
   const { am, persistence } = await persistenceFor([OLD_ROW], {
     log: (line) => errors.push(line),
-    writerOptions: { log: () => {}, sleep: () => new Promise((r) => retries.push(() => r(undefined))) },
+    writerOptions: { log: () => {}, sleep: gate.sleep },
   });
   await logged(() => am.ensureTokenFresh(0));
   assert.equal(am.accounts[0].refreshToken, 'rt-new', 'the minted pair is kept');
   assert.ok(am.accounts[0]._persistPending, 'its save is pending');
-  await until(() => retries.length === 1);
-  retries.shift()?.();
-  await until(() => retries.length === 1);
+  (await gate.parked())();
+  const releaseNext = await gate.parked();
   assert.deepEqual(persistence.writer.pendingKeys(), [am.accounts[0]], 'still being retried');
   assert.equal(errors.filter(l => /ERROR: the refreshed token of "a" cannot be saved: no row/.test(l)).length, 1, errors.join('\n'));
   // Removed from the fleet: the next attempt drops it.
   const account = am.accounts[0];
   am.removeAccount(0);
-  retries.shift()?.();
-  await until(() => persistence.writer.pendingKeys().length === 0);
+  releaseNext();
+  await writerSettled(persistence.writer);
   assert.equal(account._persistPending ?? null, null);
 });
 
@@ -544,37 +579,34 @@ test('a directory that cannot be synced warns once and the write still counts as
   assert.equal(syncWarnings.length, 1, warnings.join('\n'));
 });
 
-/** until(), for a condition that waits on the config lock's real 25 ms poll:
- * checked every few ms, with a generous cap so a regression fails, not hangs. */
-async function untilPolled(predicate) {
-  for (let i = 0; i < 2000 && !predicate(); i++) await new Promise((r) => setTimeout(r, 5));
-  assert.ok(predicate(), 'condition never reached');
-}
-
-// CR-3: a save that finds a sign-in on disk only after the pair was published
-// (past the publish wait, or on a retry) is reconciled like an early one: the
-// account takes the disk row's credential by id, while memory still holds the
-// pair that save was for. Otherwise memory is left alone.
-
-/** A server-shaped setup whose writer retries only when the test says so. */
+/** A server-shaped setup whose writer retries only when the test says so. The
+ * lock wait stays short: a holder the test forgets to release costs seconds. */
 async function latePersistence(t, { publishWaitMs }) {
   const { createTokenPersistence } = await import('../src/account-pairing.js');
   const config = { accounts: [{ ...OLD_ROW }] };
   const am = new AccountManager(config.accounts, 0.98, { refreshFn: async () => ({ ...NEW }), tokenPublishWaitMs: publishWaitMs });
-  /** @type {(() => void)[]} */
-  const retries = [];
+  const gate = retryGate();
   const state = { reloads: 0 };
   const persistence = createTokenPersistence({
     accountManager: am, config, log: () => {}, reload: async () => { state.reloads += 1; },
-    writerOptions: { log: () => {}, sleep: () => new Promise((r) => retries.push(() => r(undefined))) },
+    writerOptions: { log: () => {}, sleep: gate.sleep },
   });
   am.setTokenPersister((account, tokens, info) => persistence.persist(account, tokens, info));
   am.onTokenSuperseded((account) => persistence.superseded(account));
   am.onTokenRefresh((idx, tokens, info) => { if (!info) persistence.installed(idx, tokens); });
   const prevWait = process.env.TEAMCLAUDE_CONFIG_LOCK_WAIT_MS;
-  process.env.TEAMCLAUDE_CONFIG_LOCK_WAIT_MS = '600000';
+  process.env.TEAMCLAUDE_CONFIG_LOCK_WAIT_MS = '3000';
   t.after(() => { if (prevWait === undefined) delete process.env.TEAMCLAUDE_CONFIG_LOCK_WAIT_MS; else process.env.TEAMCLAUDE_CONFIG_LOCK_WAIT_MS = prevWait; });
-  return { am, persistence, retries, state };
+  return { am, persistence, gate, state };
+}
+
+/** Hold the config lock as another live process would; released by the test or, whatever happens, after it. */
+function holdLock(t, /** @type {string} */ path) {
+  const lockPath = `${path}.lock`;
+  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }));
+  const release = () => { try { unlinkSync(lockPath); } catch { /* released already */ } };
+  t.after(release);
+  return release;
 }
 
 const SIGNED_IN = { ...OLD_ROW, accessToken: 'at-signin', refreshToken: 'rt-signin', expiresAt: Date.now() + 60_000 };
@@ -583,18 +615,22 @@ const configWith = (/** @type {any[]} */ accounts) => JSON.stringify({ proxy: { 
 test('a save queued behind the config lock past the publish wait that finds a sign-in hands the account the winning credential', async (t) => {
   const file = await configFile(t, [OLD_ROW]);
   const { am, persistence, state } = await latePersistence(t, { publishWaitMs: 0 });
-  // Another process holds the config lock: the save waits behind it.
-  writeFileSync(`${file.path}.lock`, JSON.stringify({ pid: process.pid, at: Date.now() }));
+  // Another process holds the config lock: the save waits behind it. The
+  // sign-in is on disk before the save gets there (if the short lock wait ran
+  // out first, the save would still meet it).
+  const release = holdLock(t, file.path);
+  await writeFile(file.path, configWith([SIGNED_IN]));
   await logged(() => am.ensureTokenFresh(0));
   assert.equal(am.accounts[0].refreshToken, 'rt-new', 'published past the wait, its save still queued');
-  assert.ok(am.accounts[0]._persistPending);
-  // A sign-in lands, then the lock is let go.
-  await writeFile(file.path, configWith([SIGNED_IN]));
+  const marker = am.accounts[0]._persistPending;
+  assert.ok(marker);
   const lines = await logged(async () => {
-    unlinkSync(`${file.path}.lock`);
-    await untilPolled(() => am.accounts[0].refreshToken === 'rt-signin');
-    await untilPolled(() => persistence.writer.pendingKeys().length === 0);
+    release();
+    // The manager's reaction to `final` (the adoption) was registered first.
+    await marker.final;
+    await writerSettled(persistence.writer);
   });
+  assert.equal(am.accounts[0].refreshToken, 'rt-signin');
   assert.equal(am.accounts[0].credential, 'at-signin', 'the winning credential, though it expires sooner');
   assert.equal(am.accounts[0]._persistPending ?? null, null);
   assert.equal(state.reloads, 0);
@@ -606,7 +642,7 @@ test('a save retried after a failed first attempt that finds a sign-in hands the
   const file = await configFile(t, [OLD_ROW]);
   const { dirname } = await import('node:path');
   const dir = dirname(file.path);
-  const { am, persistence, retries } = await latePersistence(t, { publishWaitMs: 5_000 });
+  const { am, persistence, gate } = await latePersistence(t, { publishWaitMs: 600_000 });
   chmodSync(dir, 0o500); // the first attempt cannot write: EACCES
   t.after(() => { try { chmodSync(dir, 0o700); } catch { /* removed already */ } });
   const quiet = console.error;
@@ -615,16 +651,18 @@ test('a save retried after a failed first attempt that finds a sign-in hands the
     await logged(() => am.ensureTokenFresh(0));
   } finally {
     console.error = quiet;
+    chmodSync(dir, 0o700);
   }
   assert.equal(am.accounts[0].refreshToken, 'rt-new', 'published, its save pending');
-  await writeFile(file.path, configWith([SIGNED_IN])); // an existing file stays writable
-  chmodSync(dir, 0o700);
+  const marker = am.accounts[0]._persistPending;
+  assert.ok(marker);
+  await writeFile(file.path, configWith([SIGNED_IN]));
   await logged(async () => {
-    await untilPolled(() => retries.length > 0);
-    retries.shift()?.();
-    await untilPolled(() => am.accounts[0].refreshToken === 'rt-signin');
-    await untilPolled(() => persistence.writer.pendingKeys().length === 0);
+    (await gate.parked())();
+    await marker.final;
+    await writerSettled(persistence.writer);
   });
+  assert.equal(am.accounts[0].refreshToken, 'rt-signin');
   assert.equal(am.accounts[0].credential, 'at-signin');
   assert.equal((await file.read()).accounts[0].refreshToken, 'rt-signin');
 });
@@ -632,14 +670,17 @@ test('a save retried after a failed first attempt that finds a sign-in hands the
 test('a late superseded save leaves memory alone once the account has moved on', async (t) => {
   const file = await configFile(t, [OLD_ROW]);
   const { am, persistence } = await latePersistence(t, { publishWaitMs: 0 });
-  writeFileSync(`${file.path}.lock`, JSON.stringify({ pid: process.pid, at: Date.now() }));
+  const release = holdLock(t, file.path);
+  await writeFile(file.path, configWith([SIGNED_IN]));
   await logged(() => am.ensureTokenFresh(0));
+  const marker = am.accounts[0]._persistPending;
+  assert.ok(marker);
   // Memory moves on before the save lands (the credential store, say).
   am.updateAccountTokens(0, { accessToken: 'at-store', refreshToken: 'rt-store', expiresAt: Date.now() + 3_600_000 });
-  await writeFile(file.path, configWith([SIGNED_IN]));
   const lines = await logged(async () => {
-    unlinkSync(`${file.path}.lock`);
-    await untilPolled(() => persistence.writer.pendingKeys().length === 0);
+    release();
+    await marker.final;
+    await writerSettled(persistence.writer);
   });
   assert.equal(am.accounts[0].refreshToken, 'rt-store', 'memory keeps what it moved on to');
   assert.ok(lines.some(l => /A late save for "a" found a different credential in the config; the account has moved on since/.test(l)), lines.join('\n'));

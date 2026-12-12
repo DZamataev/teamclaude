@@ -655,7 +655,8 @@ function deferred() {
  * generation carries the older one's state (a credential baseline). A key
  * `keep` no longer accepts (an account removed) is dropped as superseded.
  * `flush(capMs)` gives every pending key one immediate attempt, whatever its
- * backoff, and returns the keys still pending; `pendingKeys()` names them.
+ * backoff, and returns the keys still pending; `pendingKeys()` names them,
+ * and `idle()` resolves once none is left.
  * @template K, V
  * @param {(key: K, value: V) => Promise<unknown>} persist
  * @param {{ delaysMs?: number[], sleep?: (ms: number) => Promise<unknown>, log?: (line: string) => void, describe?: (key: K) => string, keep?: (key: K) => boolean }} [options]
@@ -674,6 +675,16 @@ export function createRetryingWriter(persist, {
   /** @type {Map<K, Entry>} */
   const entries = new Map();
   let generations = 0;
+  /** @type {(() => void)[]} */
+  let idleWaiters = [];
+  /** Remove a settled key; tell idle() waiters once nothing is pending. @param {K} key */
+  const settled = (key) => {
+    entries.delete(key);
+    if (entries.size > 0) return;
+    const waiters = idleWaiters;
+    idleWaiters = [];
+    for (const resolve of waiters) resolve();
+  };
 
   /** @param {Generation} g @param {WriteOutcome|'pending'} outcome */
   const settleFirst = (g, outcome) => {
@@ -701,7 +712,7 @@ export function createRetryingWriter(persist, {
     for (;;) {
       const g = e.current;
       if (!keep(key)) {
-        entries.delete(key);
+        settled(key);
         settleFinal(g, 'superseded');
         log(`[TeamClaude] Dropped the unsaved ${describe(key)}: no longer configured`);
         attempted(e);
@@ -737,7 +748,7 @@ export function createRetryingWriter(persist, {
       failures = 0;
       // Both in the same tick as the check, so a write arriving after this
       // point starts a loop of its own.
-      if (e.current === g) entries.delete(key);
+      if (e.current === g) settled(key);
       attempted(e);
       if (!entries.has(key) || entries.get(key) !== e) return;
       // A newer generation arrived during the write: write that one, at once.
@@ -783,6 +794,11 @@ export function createRetryingWriter(persist, {
     /** @returns {K[]} */
     pendingKeys() {
       return [...entries.keys()];
+    },
+    /** Resolves once no key has a write pending (at once when none has). */
+    idle() {
+      if (entries.size === 0) return Promise.resolve();
+      return new Promise((/** @type {(value: void) => void} */ resolve) => { idleWaiters.push(() => resolve()); });
     },
     /**
      * @param {number} capMs

@@ -8900,8 +8900,8 @@ export class AccountManager {
  * left, so a hung grant or a write that keeps failing ends at the deadline
  * instead of holding the process. While writes are still failing with nothing
  * else in flight, it pauses `pauseMs` between attempts rather than spin.
- * Returns what is still unsaved (writer keys) and the accounts whose grant was
- * still running, for the caller to report.
+ * Returns what is still unsaved (writer keys), for the caller to report, and
+ * the accounts whose grant was still running, each already reported here.
  * @template K
  * @param {{
  *   accountManager: { closeRefreshes(): void, pendingRefreshes(): Promise<unknown>[], refreshingAccounts(): Record<string, any>[] },
@@ -8913,6 +8913,7 @@ export class AccountManager {
  *   sleep?: (ms: number) => Promise<unknown>,
  *   pauseMs?: number,
  *   flushCapMs?: number,
+ *   log?: (line: string) => void,
  * }} options
  * @returns {Promise<{ idle: boolean|null, unsaved: K[], granting: Record<string, any>[] }>}
  */
@@ -8920,7 +8921,7 @@ export async function settleTokensForShutdown({
   accountManager, writer, deadline, drainMs = null, waitForIdle = null,
   now = Date.now,
   sleep = ms => new Promise(resolve => { setTimeout(resolve, ms).unref?.(); }),
-  pauseMs = 1_000, flushCapMs = 5_000,
+  pauseMs = 1_000, flushCapMs = 5_000, log = line => console.error(line),
 }) {
   const remaining = () => Math.max(0, deadline - now());
   /** @template T @param {Promise<T>} work @param {number} ms */
@@ -8941,5 +8942,11 @@ export async function settleTokensForShutdown({
     if (!granting && left.length === 0) break;
     if (!granting) await sleep(Math.min(pauseMs, remaining()));
   }
-  return { idle, unsaved: writer.pendingKeys(), granting: accountManager.refreshingAccounts() };
+  const granting = accountManager.refreshingAccounts();
+  // A grant still out when the budget ends may already have rotated the token
+  // upstream: its answer dies with the process, and the file keeps the old one.
+  for (const account of granting) {
+    log(`[TeamClaude] ERROR: the token renewal for "${safeLine(account.name, 64)}" was still in flight when the shutdown budget ran out; the rotation may be lost. If the account cannot renew after the restart, run: teamclaude login`);
+  }
+  return { idle, unsaved: writer.pendingKeys(), granting };
 }

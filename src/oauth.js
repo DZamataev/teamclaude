@@ -264,16 +264,15 @@ export function isRefreshRejection(err) {
 
 /**
  * Refresh an expired OAuth access token using the refresh token.
- * Retries a 5xx and a network failure, with exponential backoff. The catch
- * below reads the error's own name, message and code, never its `cause`:
- * - direct: any `fetch failed`, and a timeout;
- * - through the fleet's upstream proxy: a refused or reset connection, and a
- *   timeout once the tunnel is open; a CONNECT the proxy refuses or never
- *   answers, and a TLS handshake over it that times out (sx.js), are not;
- * - through an account's routing proxy: a reset or a timeout once the tunnel
- *   is open. A tunnel it fails to open arrives wrapped as ROUTING_FAILED
- *   (account-routing.js) and is not retried; the proxy's own refresh path
- *   then holds that account out of rotation (markRoutingFailed).
+ * Retries a 5xx, and a failure that proves the request never left this machine
+ * (no connection was made: refused, connect timeout, DNS, unreachable, read
+ * from the error's code or its `cause`'s), with exponential backoff. A
+ * timeout, a reset or any other failure once connected is not retried: the
+ * token endpoint may have rotated the token as it answered, and sending the
+ * same refresh token again is a reuse. A tunnel an account's routing proxy
+ * fails to open arrives wrapped as ROUTING_FAILED (account-routing.js) and is
+ * not retried either; the proxy's own refresh path then holds that account out
+ * of rotation (markRoutingFailed).
  * `routing` is the account's own egress proxy (account-routing.js); null goes
  * by the fleet path (upstream proxy when configured, direct otherwise).
  * `budgetMs`, the time a lock held for this renewal has left
@@ -282,25 +281,33 @@ export function isRefreshRejection(err) {
  * Opening a tunnel through a proxy has timeouts of its own, for the CONNECT and
  * for the TLS handshake over it (20s each through a routing proxy, 30s each
  * through the upstream proxy), and an attempt still opening one can run past
- * both the budget and REFRESH_TIMEOUT_MS. A backoff pause can still end the
- * call up to 1s past the budget, which credential-sync's STORE_RESERVE_MS
- * absorbs. Without a budget, each attempt has the REFRESH_TIMEOUT_MS bound of
- * its own, so three timed-out attempts and their backoff take about 91.5s at
- * the default; through a proxy, a tunnel still opening can hold each attempt
- * longer.
+ * the budget. A backoff pause can still end the call up to 1s past the budget,
+ * which credential-sync's STORE_RESERVE_MS absorbs. Without a budget, one sent
+ * attempt may take `grantTimeoutMs`, three REFRESH_TIMEOUT_MS by default (90s,
+ * the time three timed-out attempts used to take); through a proxy, a tunnel
+ * still opening can hold it longer.
  * @param {string} refreshToken
  * @param {string} [endpoint]
  * @param {import('./account-routing.js').RoutingProxy|null} [routing]
- * @param {{ budgetMs?: number }} [opts]
+ * @param {{ budgetMs?: number, grantTimeoutMs?: number }} [opts]  `grantTimeoutMs`: how long one sent attempt may take (see below)
  */
-export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_ENDPOINT, routing = null, { budgetMs = Infinity } = {}) {
+export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_ENDPOINT, routing = null, { budgetMs = Infinity, grantTimeoutMs = undefined } = {}) {
   const maxRetries = 2;
   const baseDelayMs = 500;
-  // Bound each attempt so a dead pooled socket (after a network drop/reconnect)
+  // Bound the call so a dead pooled socket (after a network drop/reconnect)
   // can't hang the refresh forever. A hung refresh is especially harmful here:
   // ensureTokenFresh coalesces callers into a single _refreshPromise, so one
   // stuck refresh wedges every request for that account until a restart.
+  //
+  // But a grant that went out may already have rotated the token upstream: an
+  // attempt aborted at REFRESH_TIMEOUT_MS and sent again presents a retired
+  // refresh token (a reuse), and the answer that was coming is lost with the
+  // only working token. So a sent attempt is never cut short and resent: it
+  // gets the time all the attempts used to share (`grantTimeoutMs`, three
+  // REFRESH_TIMEOUT_MS by default, so a hung call wedges no longer than
+  // before), and only a failure that proves nothing was sent is retried.
   const timeoutMs = Number(envVar('REFRESH_TIMEOUT_MS')) || 30_000;
+  const attemptMs = grantTimeoutMs ?? timeoutMs * (maxRetries + 1);
   const deadline = Date.now() + budgetMs;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -324,7 +331,7 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
           refresh_token: refreshToken,
           client_id: DEFAULT_CLIENT_ID,
         }),
-        signal: AbortSignal.timeout(Math.min(timeoutMs, left)),
+        signal: AbortSignal.timeout(Math.min(attemptMs, left)),
         routing,
       });
 
@@ -359,18 +366,24 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
 
       return tokenPairFromResponse(await res.json(), { previousRefreshToken: refreshToken });
     } catch (err) {
-      const isNetworkError = err instanceof Error &&
-        (err.name === 'TimeoutError' || err.name === 'AbortError' ||
-          err.message.includes('fetch failed') ||
-          ['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT']
-            .includes(/** @type {CodedError} */ (err).code));
-
-      if (attempt < maxRetries && isNetworkError) {
+      if (attempt < maxRetries && grantNeverSent(err)) {
         continue;
       }
       throw err;
     }
   }
+}
+
+// Failures that prove a token request never left this machine: no connection
+// was made, so the refresh token was not presented and may be sent again. A
+// timeout, a reset or any failure once connected may have reached the token
+// endpoint, which rotates the token as it answers.
+const NEVER_SENT_CODES = new Set(['ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH']);
+
+/** @param {unknown} err */
+function grantNeverSent(err) {
+  const e = /** @type {any} */ (err);
+  return NEVER_SENT_CODES.has(e?.code) || NEVER_SENT_CODES.has(e?.cause?.code);
 }
 
 /**
