@@ -279,17 +279,58 @@ export function syncRefreshedTokens(configAccounts, managerAccounts, mgrIdx, new
 }
 
 /**
+ * @typedef {{ tokens: Record<string, any>, accept: Set<string>, noInline: { importFrom: string|null, longLived: boolean } | null }} PendingRotation
+ *   `accept`: the inline refresh tokens the disk row may hold for this write to
+ *   apply (the one it rotated from, and every one it produced). `noInline`: set
+ *   when the rotation started from a row with no inline refresh token (an
+ *   `importFrom` entry): the write may then go onto a row that still has none
+ *   and still has that source mode.
+ */
+
+/**
+ * The pending write for a new rotation of an account whose in-memory config row
+ * is `row` (null when no row pairs with it). Coalesced onto a write still
+ * pending, it keeps that one's baseline and adds its own token.
+ * @param {PendingRotation|undefined} pending
+ * @param {Record<string, any>|null} row
+ * @param {Record<string, any>} tokens
+ * @returns {PendingRotation}
+ */
+export function pendingRotation(pending, row, tokens) {
+  const produced = typeof tokens.refreshToken === 'string' && tokens.refreshToken ? [tokens.refreshToken] : [];
+  if (pending) return { tokens, accept: new Set([...pending.accept, ...produced]), noInline: pending.noInline };
+  const from = typeof row?.refreshToken === 'string' && row.refreshToken ? row.refreshToken : null;
+  return {
+    tokens,
+    accept: new Set([...(from ? [from] : []), ...produced]),
+    noInline: from ? null : sourceMode(row),
+  };
+}
+
+/** @param {Record<string, any>|null|undefined} row */
+function sourceMode(row) {
+  return { importFrom: typeof row?.importFrom === 'string' ? row.importFrom : null, longLived: row?.longLived === true };
+}
+
+/**
  * Write a pending token rotation onto the disk row of its account, but only
- * while that row still descends from it: it holds the refresh token the
- * rotation started from, or one the rotation produced. Anything else is a newer
- * credential (the account signed in again while the write waited) and is kept.
- * `accept` null means no baseline was known, and the row is written as before.
- * True when written.
+ * while that row still descends from it. A row with an inline refresh token
+ * must hold the one the rotation started from, or one it produced. A row with
+ * none qualifies only when the rotation also started from none, and the row's
+ * source mode (`importFrom`, `longLived`) is unchanged. Anything else is a newer
+ * credential (a sign-in, an import, a long-lived login while the write waited)
+ * and is kept. True when written.
  * @param {Record<string, any>} row
- * @param {{ tokens: Record<string, any>, accept: Set<unknown>|null }} pending
+ * @param {PendingRotation} pending
  */
 export function applyRefreshedTokens(row, pending) {
-  if (pending.accept && !pending.accept.has(row.refreshToken)) return false;
+  const inline = typeof row.refreshToken === 'string' && row.refreshToken ? row.refreshToken : null;
+  const descends = inline
+    ? pending.accept.has(inline)
+    : pending.noInline != null
+      && sourceMode(row).importFrom === pending.noInline.importFrom
+      && sourceMode(row).longLived === pending.noInline.longLived;
+  if (!descends) return false;
   row.accessToken = pending.tokens.accessToken;
   row.refreshToken = pending.tokens.refreshToken;
   row.expiresAt = pending.tokens.expiresAt;

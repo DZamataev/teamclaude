@@ -1,5 +1,5 @@
 import { readFile, open, mkdir, chmod, rename, unlink, realpath } from 'node:fs/promises';
-import { openSync, writeSync, closeSync, readFileSync, writeFileSync, linkSync, statSync, existsSync, unlinkSync } from 'node:fs';
+import { openSync, closeSync, readFileSync, writeFileSync, linkSync, statSync, existsSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -157,6 +157,30 @@ export async function writeJsonAtomic(path, value, { space = 2 } = {}) {
     // Never leave a half-written copy of the credentials lying beside the config.
     await unlink(tmp).catch(() => {});
     throw err;
+  }
+  // The rename is durable only once the directory entry is: without this, a
+  // power loss can bring back the old file, and with it a refresh token that
+  // upstream has already retired.
+  await syncDirectory(dirname(path));
+}
+
+/**
+ * fsync a directory. Not on Windows, which cannot open one for it; and a
+ * filesystem that refuses to sync a directory (EISDIR, EINVAL, EPERM) is
+ * taken at its word.
+ * @param {string} dir
+ */
+async function syncDirectory(dir) {
+  if (process.platform === 'win32') return;
+  let fh;
+  try {
+    fh = await open(dir, 'r');
+    await fh.sync();
+  } catch (err) {
+    const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+    if (code !== 'EISDIR' && code !== 'EINVAL' && code !== 'EPERM') throw err;
+  } finally {
+    await fh?.close();
   }
 }
 
@@ -357,16 +381,42 @@ const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDE
  */
 export function publishLockFile(path, text) {
   const temp = `${path}.${process.pid}-${randomBytes(6).toString('hex')}.tmp`;
-  writeFileSync(temp, text, { flag: 'wx', mode: 0o600 });
+  // Whether this call created the temp file: only then is it this call's to
+  // remove, whichever step fails (a full disk or a quota on the write included).
+  let created = false;
   try {
-    linkSync(temp, path);
-  } catch (err) {
-    if (!NO_HARD_LINKS.has(/** @type {NodeJS.ErrnoException} */ (err).code || '')) throw err;
-    const fd = openSync(path, 'wx', 0o600);
-    try { writeSync(fd, text); } finally { closeSync(fd); }
+    writeWhole(temp, text, () => { created = true; });
+    try {
+      linkSync(temp, path);
+    } catch (err) {
+      if (!NO_HARD_LINKS.has(/** @type {NodeJS.ErrnoException} */ (err).code || '')) throw err;
+      writeWhole(path, text);
+    }
   } finally {
-    try { unlinkSync(temp); } catch { /* already gone */ }
+    if (created) {
+      try { unlinkSync(temp); } catch { /* already gone */ }
+    }
   }
+}
+
+/**
+ * Create `path` exclusively and write `text` to it; a failed write removes
+ * the file this call created, so no empty or partial file is left behind.
+ * @param {string} path
+ * @param {string} text
+ * @param {() => void} [onCreate]
+ */
+function writeWhole(path, text, onCreate) {
+  const fd = openSync(path, 'wx', 0o600);
+  onCreate?.();
+  try {
+    writeFileSync(fd, text);
+  } catch (err) {
+    closeSync(fd);
+    try { unlinkSync(path); } catch { /* best effort */ }
+    throw err;
+  }
+  closeSync(fd);
 }
 
 /**
@@ -523,9 +573,10 @@ const lockQueues = new Map();
  * A lock that cannot be had within the budget, or created at all, is given up
  * on with one warning and `fn` runs anyway, as upstream: a writer must never
  * hang. The lock is released, if it was ours, whether `fn` resolves or throws.
+ * `fn` is told whether it runs under the lock (`locked: false` after giving up).
  * @template T
  * @param {string} configPath
- * @param {() => T | Promise<T>} fn
+ * @param {(info: { locked: boolean }) => T | Promise<T>} fn
  * @returns {Promise<T>}
  */
 export function withConfigLock(configPath, fn) {
@@ -534,7 +585,7 @@ export function withConfigLock(configPath, fn) {
     await mkdir(dirname(lockPath), { recursive: true });
     const ours = await acquireConfigLock(lockPath);
     try {
-      return await fn();
+      return await fn({ locked: ours != null });
     } finally {
       if (ours != null && removeIfSame(lockPath, ours) === 'changed') {
         console.error(`[TeamClaude] ${lockPath} was replaced while this process held it; left the newer lock in place`);
@@ -548,17 +599,40 @@ export function withConfigLock(configPath, fn) {
 }
 
 /**
+ * @typedef {'committed'|'committed-unlocked'|'superseded'|'coalesced'} WriteOutcome
+ *   committed: written and synced to disk; committed-unlocked: the same, but
+ *   written around a lock holder stuck past its budget; superseded: nothing to
+ *   write (a different credential on disk, no row, the key dropped);
+ *   coalesced: a newer value for the key replaced this one before it was written.
+ */
+
+/** @template T @returns {{ promise: Promise<T>, resolve: (value: T) => void }} */
+function deferred() {
+  /** @type {(value: T) => void} */
+  let resolve = () => {};
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+/**
  * A writer for values that must reach the config eventually — a rotated
  * refresh token above all, which upstream has already invalidated the old one
- * for. `write(key, next)` records the latest value for `key` (`next` may be a
- * function of the pending value, to carry state across rotations) and makes
- * sure one loop per key persists it with `persist(key, value)`. A failed write
- * (an I/O error: the lock itself never refuses) is retried with backoff instead
- * of dropping the value, with one warning per episode and a line when it lands.
- * A newer value replaces a pending one, so an older value never lands after a
- * newer. A key `keep` no longer accepts (an account removed) is dropped.
- * `flush(capMs)` makes one immediate attempt for every pending key, for a
- * shutdown, and returns the keys still unsaved.
+ * for. Each write is a generation of its key. One loop per key persists the
+ * latest generation with `persist(key, value)`, which resolves with
+ * 'committed', 'committed-unlocked' or 'superseded' (any other value reads as
+ * 'committed') and rejects on a failed write (an I/O error: the lock itself
+ * never refuses). A failed write is retried with backoff instead of dropped,
+ * with one warning per episode, and a line when a commit lands after it.
+ *
+ * `writeAndReport(key, next)` returns `{ gen, first, final }`: `first` settles
+ * with the outcome of this generation's first attempt, or 'pending' when that
+ * attempt failed; `final` with its committed or superseded outcome, or
+ * 'coalesced' when a newer generation replaced it before it was written.
+ * `next` may be a function of the value still pending for the key, so a newer
+ * generation carries the older one's state (a credential baseline). A key
+ * `keep` no longer accepts (an account removed) is dropped as superseded.
+ * `flush(capMs)` gives every pending key one immediate attempt, whatever its
+ * backoff, and returns the keys still pending; `pendingKeys()` names them.
  * @template K, V
  * @param {(key: K, value: V) => Promise<unknown>} persist
  * @param {{ delaysMs?: number[], sleep?: (ms: number) => Promise<unknown>, log?: (line: string) => void, describe?: (key: K) => string, keep?: (key: K) => boolean }} [options]
@@ -570,80 +644,141 @@ export function createRetryingWriter(persist, {
   describe = key => String(key),
   keep = () => true,
 } = {}) {
-  /** @type {Map<K, V>} */
-  const latest = new Map();
-  /** @type {Map<K, Promise<void>>} */
-  const running = new Map();
-  /** @param {K} key  true when the key is gone and its loop should end */
-  function dropIfUnwanted(key) {
-    if (!latest.has(key)) return true;
-    if (keep(key)) return false;
-    latest.delete(key);
-    log(`[TeamClaude] Dropped the unsaved ${describe(key)}: no longer configured`);
-    return true;
-  }
-  /** @param {K} key */
-  async function loop(key) {
+  /**
+   * @typedef {{ gen: number, value: V, firstDone: boolean, first: ReturnType<typeof deferred<WriteOutcome|'pending'>>, final: ReturnType<typeof deferred<WriteOutcome>> }} Generation
+   * @typedef {{ current: Generation, inFlight: Generation|null, wake: (() => void)|null, attempted: ReturnType<typeof deferred<void>> }} Entry
+   */
+  /** @type {Map<K, Entry>} */
+  const entries = new Map();
+  let generations = 0;
+
+  /** @param {Generation} g @param {WriteOutcome|'pending'} outcome */
+  const settleFirst = (g, outcome) => {
+    if (g.firstDone) return;
+    g.firstDone = true;
+    g.first.resolve(outcome);
+  };
+  /** @param {Generation} g @param {WriteOutcome} outcome */
+  const settleFinal = (g, outcome) => {
+    settleFirst(g, outcome);
+    g.final.resolve(outcome);
+  };
+  /** @param {Entry} e  tell flush that an attempt has finished */
+  const attempted = (e) => {
+    const done = e.attempted;
+    e.attempted = deferred();
+    done.resolve();
+  };
+  /** @param {unknown} o @returns {WriteOutcome} */
+  const outcomeOf = o => (o === 'committed-unlocked' || o === 'superseded' ? o : 'committed');
+
+  /** @param {K} key @param {Entry} e */
+  async function loop(key, e) {
     let failures = 0;
     for (;;) {
-      // Flushed, or removed, while this loop slept.
-      if (dropIfUnwanted(key)) { running.delete(key); return; }
-      const value = /** @type {V} */ (latest.get(key));
-      try {
-        await persist(key, value);
-        if (latest.get(key) === value) {
-          // Both in the same tick as the check, so a write() arriving after
-          // this point starts a loop of its own.
-          latest.delete(key);
-          running.delete(key);
-          if (failures) log(`[TeamClaude] Saved ${describe(key)} after ${failures} failed ${failures === 1 ? 'attempt' : 'attempts'}`);
-          return;
-        }
-        // A newer value arrived during the write: write that one too, at once.
-      } catch (err) {
-        if (failures === 0) log(`[TeamClaude] Could not save ${describe(key)} yet (${/** @type {Error} */ (err).message}); kept in memory, retrying`);
-        failures += 1;
-        await sleep(delaysMs[Math.min(failures - 1, delaysMs.length - 1)]);
+      const g = e.current;
+      if (!keep(key)) {
+        entries.delete(key);
+        settleFinal(g, 'superseded');
+        log(`[TeamClaude] Dropped the unsaved ${describe(key)}: no longer configured`);
+        attempted(e);
+        return;
       }
+      e.inFlight = g;
+      /** @type {WriteOutcome|null} */
+      let outcome = null;
+      /** @type {unknown} */
+      let error = null;
+      try {
+        outcome = outcomeOf(await persist(key, g.value));
+      } catch (err) {
+        error = err;
+      }
+      e.inFlight = null;
+      if (outcome == null) {
+        if (failures === 0) log(`[TeamClaude] Could not save ${describe(key)} yet (${/** @type {Error} */ (error)?.message ?? error}); kept in memory, retrying`);
+        failures += 1;
+        settleFirst(g, 'pending');
+        // Replaced while it was being written: the newer generation carries it.
+        if (e.current !== g) settleFinal(g, 'coalesced');
+        attempted(e);
+        await Promise.race([
+          sleep(delaysMs[Math.min(failures - 1, delaysMs.length - 1)]),
+          new Promise((resolve) => { e.wake = () => resolve(undefined); }),
+        ]);
+        e.wake = null;
+        continue;
+      }
+      settleFinal(g, outcome);
+      if (failures && outcome !== 'superseded') log(`[TeamClaude] Saved ${describe(key)} after ${failures} failed ${failures === 1 ? 'attempt' : 'attempts'}`);
+      failures = 0;
+      // Both in the same tick as the check, so a write arriving after this
+      // point starts a loop of its own.
+      if (e.current === g) entries.delete(key);
+      attempted(e);
+      if (!entries.has(key) || entries.get(key) !== e) return;
+      // A newer generation arrived during the write: write that one, at once.
     }
   }
+
+  /**
+   * @param {K} key
+   * @param {V | ((pending: V | undefined) => V)} next
+   * @returns {{ gen: number, first: Promise<WriteOutcome|'pending'>, final: Promise<WriteOutcome> }}
+   */
+  function writeAndReport(key, next) {
+    const e = entries.get(key);
+    const value = typeof next === 'function' ? /** @type {(pending: V | undefined) => V} */ (next)(e?.current.value) : next;
+    /** @type {Generation} */
+    const g = { gen: ++generations, value, firstDone: false, first: deferred(), final: deferred() };
+    if (!e) {
+      /** @type {Entry} */
+      const fresh = { current: g, inFlight: null, wake: null, attempted: deferred() };
+      entries.set(key, fresh);
+      loop(key, fresh);
+    } else {
+      const old = e.current;
+      e.current = g;
+      // Not yet being written: it never will be, as itself.
+      if (old !== e.inFlight) settleFinal(old, 'coalesced');
+      // A new value goes out now, not at the end of the old one's backoff.
+      e.wake?.();
+    }
+    return { gen: g.gen, first: g.first.promise, final: g.final.promise };
+  }
+
   return {
+    writeAndReport,
     /**
+     * writeAndReport, for a caller that waits only for the final outcome.
      * @param {K} key
      * @param {V | ((pending: V | undefined) => V)} next
-     * @returns {Promise<void>}
      */
     write(key, next) {
-      latest.set(key, typeof next === 'function' ? /** @type {(pending: V | undefined) => V} */ (next)(latest.get(key)) : next);
-      let pending = running.get(key);
-      if (!pending) {
-        // loop() yields at its first await, before it can delete this entry.
-        pending = loop(key);
-        running.set(key, pending);
-      }
-      return pending;
+      return writeAndReport(key, next).final;
+    },
+    /** @returns {K[]} */
+    pendingKeys() {
+      return [...entries.keys()];
     },
     /**
      * @param {number} capMs
      * @returns {Promise<K[]>}
      */
     async flush(capMs) {
+      const attempts = [...entries.values()].map((e) => {
+        const next = e.attempted.promise;
+        e.wake?.();
+        return next;
+      });
       /** @type {ReturnType<typeof setTimeout>|undefined} */
       let timer;
-      const attempts = [...latest.keys()].map(async (key) => {
-        if (dropIfUnwanted(key)) return;
-        const value = /** @type {V} */ (latest.get(key));
-        try {
-          await persist(key, value);
-          if (latest.get(key) === value) latest.delete(key);
-        } catch { /* still pending: reported by the caller */ }
-      });
       await Promise.race([
         Promise.all(attempts),
-        new Promise(resolve => { timer = setTimeout(resolve, capMs); }),
+        new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, capMs)); }),
       ]);
       clearTimeout(timer);
-      return [...latest.keys()];
+      return [...entries.keys()];
     },
   };
 }
@@ -669,10 +804,11 @@ export async function saveConfig(config) {
  */
 export function atomicConfigUpdate(updater) {
   const path = getConfigPath();
-  return withConfigLock(path, async () => {
+  return withConfigLock(path, async (info) => {
     const config = await loadConfig() || createDefaultConfig();
     // SKIP_WRITE: the updater found nothing to change; the file stays as it is.
-    if (await updater(config) === SKIP_WRITE) return config;
+    // `info.locked` tells it whether the write goes out under the lock.
+    if (await updater(config, info) === SKIP_WRITE) return config;
     // A row the updater added (a login, an API key, an import) is written with
     // its id, minted here rather than by every reader. A row written without
     // one is given a fresh id by each read: the running server pairs its token

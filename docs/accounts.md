@@ -157,6 +157,19 @@ A rename keeps quota readings, and an account removed and added back as a new en
 
 `login`, `import`, `enable`, `disable`, `priority`, `rename` and `routing` notify a running server to reload, so credential, priority, enable/disable, name and routing changes are picked up live; the same reload (POST `/teamclaude/reload`, or **R** in the TUI) also applies hand edits to an account's `upstream`/`modelMap`. Account **removals** made on disk (`teamclaude remove` from another shell, or a hand edit) are applied by the same reload: a running account whose entry is gone from the file is dropped from the fleet, and the reload reports how many it added and how many it removed. An account added in the TUI is safe during the moment between its addition and its save — a reload that reads the file first leaves it alone rather than treating the missing row as a removal. Removing one from the TUI or through the [MCP endpoint](usage.md#mcp-endpoint)'s `remove_account` takes effect at once.
 
+## When a renewed token reaches the disk
+
+A token refresh rotates the refresh token: the moment the token endpoint answers, the one it was sent is retired. So the running server writes the new pair to the config, and syncs it to disk, before the account starts using it. The log says `Token refreshed for account "<name>"` and then `Token persisted for "<name>"` (with `(written without the config lock)` when the write had to go around a lock holder stuck past its wait). If the write fails, or takes longer than five seconds, the account uses the new pair anyway, so requests keep flowing, the log says `Token refreshed for account "<name>" (persistence pending)`, and the write is retried until it lands (`Token persisted` follows). Meanwhile the account does not renew again unless its token has expired or a request is refused with 401. A write never replaces a different credential: if the account's row was signed in again, imported, or switched to a long-lived login while the write waited, the minted pair is dropped (`Discarding refresh result … the config holds a different credential`) and the server reloads the row from the file.
+
+On a graceful stop (SIGTERM, SIGINT, `q` in the TUI) the server stops taking requests, drains them if `proxy.drainTimeoutSeconds` is set, lets renewals already running finish, and retries any write still pending, all within the drain time plus 30 seconds. An account whose renewal or write did not finish in that time is named in the log (`… may need: teamclaude login`). A second signal exits at once.
+
+What can still be lost, and needs a `teamclaude login` for that account:
+
+- a kill between the token endpoint's answer and the server reading it;
+- a kill between reading it and the write landing: normally milliseconds, but on the `persistence pending` path until the retry lands, while the account is already using the new access token;
+- with callback.net signed in, a kill during the store's own work after the renewal;
+- a renewal or write still unfinished when the shutdown budget runs out.
+
 ## Syncing accounts across machines (callback.net)
 
 A pooled OAuth token lives a few days, and then has to be signed in again — on every machine that holds a copy. Sign each install in to [callback.net](https://www.callback.net/) instead, and they keep each other's tokens:

@@ -489,7 +489,7 @@ for (const relogin of [false, true]) {
       );
       const { restore } = captureBypassWarnings();
       try {
-        await writer.write('acc', { tokens: { accessToken: 'at-1', refreshToken: 'rt-1', expiresAt: 2 }, accept: new Set(['rt-0', 'rt-1']) });
+        await writer.write('acc', { tokens: { accessToken: 'at-1', refreshToken: 'rt-1', expiresAt: 2 }, accept: new Set(['rt-0', 'rt-1']), noInline: null });
       } finally {
         restore();
         chmodSync(dir, 0o700);
@@ -513,9 +513,17 @@ test('applyRefreshedTokens writes only onto a row descended from the rotation', 
   const newer = { refreshToken: 'rt-relogin', accessToken: 'at-relogin' };
   assert.equal(applyRefreshedTokens(newer, { tokens, accept }), false);
   assert.deepEqual(newer, { refreshToken: 'rt-relogin', accessToken: 'at-relogin' });
-  // No baseline known: written as before.
-  const unknown = { refreshToken: 'anything' };
-  assert.equal(applyRefreshedTokens(unknown, { tokens, accept: null }), true);
+  // A rotation that started from a row with no inline token (importFrom) goes
+  // only onto a row that still has none and the same source mode.
+  const noInline = { importFrom: '~/.claude/.credentials.json', longLived: false };
+  const delegated = { importFrom: '~/.claude/.credentials.json' };
+  assert.equal(applyRefreshedTokens(delegated, { tokens, accept: new Set(['rt-2']), noInline }), true);
+  assert.equal(delegated.refreshToken, 'rt-2');
+  const signedIn = { refreshToken: 'rt-relogin' };
+  assert.equal(applyRefreshedTokens(signedIn, { tokens, accept: new Set(['rt-2']), noInline }), false);
+  const longLived = { accessToken: 'year-token', longLived: true };
+  assert.equal(applyRefreshedTokens(longLived, { tokens, accept: new Set(['rt-2']), noInline }), false);
+  assert.deepEqual(longLived, { accessToken: 'year-token', longLived: true }, 'a long-lived sign-in is kept');
 });
 
 test('a retrying writer drops a pending value its key no longer wants', async () => {
@@ -584,4 +592,45 @@ test('a retrying writer writes the newest value last, whatever arrives mid-write
   await done;
   assert.equal(persisted.at(-1), 'v3');
   assert.ok(!persisted.includes('v1'), `a superseded value was written: ${persisted.join(',')}`);
+});
+
+// The updater is told whether its write goes out under the lock, so a token
+// save written around a stuck holder can be reported as such.
+test('an updater learns whether it runs under the lock', async () => {
+  await withConfigDir(async ({ cfg, lockPath }) => {
+    /** @type {boolean[]} */
+    const seen = [];
+    await cfg.atomicConfigUpdate((_config, info) => { seen.push(info.locked); });
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }));
+    const { restore } = captureBypassWarnings();
+    try {
+      await cfg.atomicConfigUpdate((_config, info) => { seen.push(info.locked); });
+    } finally { restore(); }
+    assert.deepEqual(seen, [true, false]);
+  }, { lockWaitMs: 100 });
+});
+
+// T1-R3-1: a lock record whose write fails after the temp file was created
+// (a full disk, a quota) leaves no temp file, and no lock, behind.
+test('a failed owner-record write leaves neither temp file nor lock', async () => {
+  await withConfigDir(async ({ dir, cfg, lockPath }) => {
+    const fs = (await import('node:fs')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
+    const realWrite = fs.writeFileSync;
+    mock.method(fs, 'writeFileSync', (/** @type {any} */ target, /** @type {any} */ data, /** @type {any} */ opts) => {
+      // The file exists by now (created, then the write ran out of space),
+      // whether it is written through its descriptor or by name.
+      if (typeof target === 'string' && target.endsWith('.tmp')) realWrite(target, '', opts);
+      if (typeof target === 'number' || target.endsWith('.tmp')) throw Object.assign(new Error('no space left'), { code: 'ENOSPC' });
+      return realWrite(target, data, opts);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => cfg.publishLockFile(lockPath, '{"pid":1}'), (/** @type {any} */ err) => err.code === 'ENOSPC');
+    } finally {
+      mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await readdir(dir), ['teamclaude.json']);
+  });
 });
