@@ -43,7 +43,7 @@ export const HEALTH_INTERVAL_MS = 1_000;
 // The calibrated cap for the candidate suite. One place to change it: the lead
 // fills in the values from verification V, and operators can override them for
 // a single deploy without editing the installed release.
-export const CANDIDATE_MEMORY_MAX = '400M';
+export const CANDIDATE_MEMORY_MAX = '800M';
 export const CANDIDATE_SWAP_MAX = '512M';
 export const CANDIDATE_CPU_WEIGHT = 20;
 export const CANDIDATE_OOM_SCORE_ADJ = 500;

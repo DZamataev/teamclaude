@@ -565,7 +565,7 @@ test('candidate tests run in a capped systemd scope with a built environment', a
     const testCall = f.calls.find(call => call.command === 'systemd-run');
     assert.deepEqual(testCall.argv, [
       '--scope', '--quiet', '--collect', `--unit=${unit}`,
-      '-p', 'MemoryMax=400M', '-p', 'MemorySwapMax=512M', '-p', 'CPUWeight=20',
+      '-p', 'MemoryMax=800M', '-p', 'MemorySwapMax=512M', '-p', 'CPUWeight=20',
       '--', 'choom', '-n', '500', '--', 'nice', '-n', '19', '/absolute/node',
       '--test', '--test-concurrency=1', '--test-timeout=120000',
       '--import', './test-helpers/isolate-env.js',
@@ -608,7 +608,7 @@ test('manager detection needs a running or degraded system manager', async () =>
   const cases = [
     ['a degraded manager still counts', { systemdState: 'degraded' }, 'systemd-run', unit => [
       '--scope', '--quiet', '--collect', `--unit=${unit}`,
-      '-p', 'MemoryMax=400M', '-p', 'MemorySwapMax=512M', '-p', 'CPUWeight=20',
+      '-p', 'MemoryMax=800M', '-p', 'MemorySwapMax=512M', '-p', 'CPUWeight=20',
       '--', 'choom', '-n', '500', '--', 'nice', '-n', '19', '/absolute/node',
     ], /systemd scope/],
     ['a manager that is not running does not', {
@@ -666,7 +666,7 @@ test('candidate memory caps accept a valid override and ignore a bad one with a 
   try {
     await bad.manager.deployRef({ ref: 'master' });
     const argv = bad.calls.find(call => call.command === 'systemd-run').argv;
-    assert.ok(argv.includes('MemoryMax=400M'));
+    assert.ok(argv.includes('MemoryMax=800M'));
     assert.ok(argv.includes('MemorySwapMax=512M'));
     assert.equal(bad.warnings.length, 2);
     assert.match(bad.warnings[0], /TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX=lots/);
@@ -683,7 +683,7 @@ test('candidate memory caps accept a valid override and ignore a bad one with a 
     try {
       await zero.manager.deployRef({ ref: 'master' });
       const argv = zero.calls.find(call => call.command === 'systemd-run').argv;
-      assert.ok(argv.includes('MemoryMax=400M'), value);
+      assert.ok(argv.includes('MemoryMax=800M'), value);
       assert.ok(argv.includes('MemorySwapMax=0'), value);
       assert.equal(zero.warnings.length, 1, value);
       assert.match(zero.warnings[0], new RegExp(`TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX=${value}`), value);
