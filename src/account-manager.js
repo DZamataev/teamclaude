@@ -8018,10 +8018,20 @@ export class AccountManager {
           account._persistPending = marker;
           persisted.final.then((final) => {
             // Only its own generation clears the marker: a newer one owns it now.
-            if (account._persistPending?.gen !== marker.gen) return;
-            account._persistPending = null;
-            if (final === 'committed' || final === 'committed-unlocked') {
+            const current = account._persistPending?.gen === marker.gen;
+            if (current) account._persistPending = null;
+            if (current && (final === 'committed' || final === 'committed-unlocked')) {
               console.log(`[TeamClaude] Token persisted for "${name}"${final === 'committed-unlocked' ? ' (written without the config lock)' : ''}`);
+            }
+            if (final !== 'superseded' || this.accounts[account.index] !== account) return;
+            // A save that found another credential on disk after the pair was
+            // published (past the wait, or on a retry): reconciled as an early
+            // one is, while memory still holds the pair this save was for.
+            if (current && account.refreshToken === tokens.refreshToken) {
+              console.log(`[TeamClaude] Discarding refresh result for "${name}" — the config holds a different credential (found after it was published)`);
+              this._onTokenSuperseded?.(account);
+            } else {
+              console.log(`[TeamClaude] A late save for "${name}" found a different credential in the config; the account has moved on since, and keeps what it holds`);
             }
           });
           this._onTokenRefresh?.(account.index, tokens, { persisted: false });

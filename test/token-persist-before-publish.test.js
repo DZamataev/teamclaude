@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { chmodSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -541,4 +542,105 @@ test('a directory that cannot be synced warns once and the write still counts as
   assert.equal((await file.read()).accounts[0].refreshToken, 'rt-2');
   const syncWarnings = warnings.filter(l => /Could not sync the directory .* \(ENOTSUP\)/.test(l));
   assert.equal(syncWarnings.length, 1, warnings.join('\n'));
+});
+
+/** until(), for a condition that waits on the config lock's real 25 ms poll:
+ * checked every few ms, with a generous cap so a regression fails, not hangs. */
+async function untilPolled(predicate) {
+  for (let i = 0; i < 2000 && !predicate(); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(predicate(), 'condition never reached');
+}
+
+// CR-3: a save that finds a sign-in on disk only after the pair was published
+// (past the publish wait, or on a retry) is reconciled like an early one: the
+// account takes the disk row's credential by id, while memory still holds the
+// pair that save was for. Otherwise memory is left alone.
+
+/** A server-shaped setup whose writer retries only when the test says so. */
+async function latePersistence(t, { publishWaitMs }) {
+  const { createTokenPersistence } = await import('../src/account-pairing.js');
+  const config = { accounts: [{ ...OLD_ROW }] };
+  const am = new AccountManager(config.accounts, 0.98, { refreshFn: async () => ({ ...NEW }), tokenPublishWaitMs: publishWaitMs });
+  /** @type {(() => void)[]} */
+  const retries = [];
+  const state = { reloads: 0 };
+  const persistence = createTokenPersistence({
+    accountManager: am, config, log: () => {}, reload: async () => { state.reloads += 1; },
+    writerOptions: { log: () => {}, sleep: () => new Promise((r) => retries.push(() => r(undefined))) },
+  });
+  am.setTokenPersister((account, tokens, info) => persistence.persist(account, tokens, info));
+  am.onTokenSuperseded((account) => persistence.superseded(account));
+  am.onTokenRefresh((idx, tokens, info) => { if (!info) persistence.installed(idx, tokens); });
+  const prevWait = process.env.TEAMCLAUDE_CONFIG_LOCK_WAIT_MS;
+  process.env.TEAMCLAUDE_CONFIG_LOCK_WAIT_MS = '600000';
+  t.after(() => { if (prevWait === undefined) delete process.env.TEAMCLAUDE_CONFIG_LOCK_WAIT_MS; else process.env.TEAMCLAUDE_CONFIG_LOCK_WAIT_MS = prevWait; });
+  return { am, persistence, retries, state };
+}
+
+const SIGNED_IN = { ...OLD_ROW, accessToken: 'at-signin', refreshToken: 'rt-signin', expiresAt: Date.now() + 60_000 };
+const configWith = (/** @type {any[]} */ accounts) => JSON.stringify({ proxy: { port: 1, apiKey: 'k' }, upstreamProxy: false, accounts });
+
+test('a save queued behind the config lock past the publish wait that finds a sign-in hands the account the winning credential', async (t) => {
+  const file = await configFile(t, [OLD_ROW]);
+  const { am, persistence, state } = await latePersistence(t, { publishWaitMs: 0 });
+  // Another process holds the config lock: the save waits behind it.
+  writeFileSync(`${file.path}.lock`, JSON.stringify({ pid: process.pid, at: Date.now() }));
+  await logged(() => am.ensureTokenFresh(0));
+  assert.equal(am.accounts[0].refreshToken, 'rt-new', 'published past the wait, its save still queued');
+  assert.ok(am.accounts[0]._persistPending);
+  // A sign-in lands, then the lock is let go.
+  await writeFile(file.path, configWith([SIGNED_IN]));
+  const lines = await logged(async () => {
+    unlinkSync(`${file.path}.lock`);
+    await untilPolled(() => am.accounts[0].refreshToken === 'rt-signin');
+    await untilPolled(() => persistence.writer.pendingKeys().length === 0);
+  });
+  assert.equal(am.accounts[0].credential, 'at-signin', 'the winning credential, though it expires sooner');
+  assert.equal(am.accounts[0]._persistPending ?? null, null);
+  assert.equal(state.reloads, 0);
+  assert.ok(lines.some(l => /Discarding refresh result for "a" — the config holds a different credential \(found after it was published\)/.test(l)), lines.join('\n'));
+  assert.equal((await file.read()).accounts[0].refreshToken, 'rt-signin', 'the sign-in is kept on disk');
+});
+
+test('a save retried after a failed first attempt that finds a sign-in hands the account the winning credential', { skip: process.getuid?.() === 0 }, async (t) => {
+  const file = await configFile(t, [OLD_ROW]);
+  const { dirname } = await import('node:path');
+  const dir = dirname(file.path);
+  const { am, persistence, retries } = await latePersistence(t, { publishWaitMs: 5_000 });
+  chmodSync(dir, 0o500); // the first attempt cannot write: EACCES
+  t.after(() => { try { chmodSync(dir, 0o700); } catch { /* removed already */ } });
+  const quiet = console.error;
+  console.error = () => {};
+  try {
+    await logged(() => am.ensureTokenFresh(0));
+  } finally {
+    console.error = quiet;
+  }
+  assert.equal(am.accounts[0].refreshToken, 'rt-new', 'published, its save pending');
+  await writeFile(file.path, configWith([SIGNED_IN])); // an existing file stays writable
+  chmodSync(dir, 0o700);
+  await logged(async () => {
+    await untilPolled(() => retries.length > 0);
+    retries.shift()?.();
+    await untilPolled(() => am.accounts[0].refreshToken === 'rt-signin');
+    await untilPolled(() => persistence.writer.pendingKeys().length === 0);
+  });
+  assert.equal(am.accounts[0].credential, 'at-signin');
+  assert.equal((await file.read()).accounts[0].refreshToken, 'rt-signin');
+});
+
+test('a late superseded save leaves memory alone once the account has moved on', async (t) => {
+  const file = await configFile(t, [OLD_ROW]);
+  const { am, persistence } = await latePersistence(t, { publishWaitMs: 0 });
+  writeFileSync(`${file.path}.lock`, JSON.stringify({ pid: process.pid, at: Date.now() }));
+  await logged(() => am.ensureTokenFresh(0));
+  // Memory moves on before the save lands (the credential store, say).
+  am.updateAccountTokens(0, { accessToken: 'at-store', refreshToken: 'rt-store', expiresAt: Date.now() + 3_600_000 });
+  await writeFile(file.path, configWith([SIGNED_IN]));
+  const lines = await logged(async () => {
+    unlinkSync(`${file.path}.lock`);
+    await untilPolled(() => persistence.writer.pendingKeys().length === 0);
+  });
+  assert.equal(am.accounts[0].refreshToken, 'rt-store', 'memory keeps what it moved on to');
+  assert.ok(lines.some(l => /A late save for "a" found a different credential in the config; the account has moved on since/.test(l)), lines.join('\n'));
 });
