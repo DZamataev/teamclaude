@@ -6,7 +6,7 @@ import { createWriteStream, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import net from 'node:net';
 import { join } from 'node:path';
-import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
+import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, createRetryingWriter, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting } from './account-manager.js';
@@ -230,6 +230,17 @@ const CLIENT_USAGE = [
 
 const args = process.argv.slice(2);
 const command = args[0];
+
+// A config write the lock refused is an answer, not a crash: one line, exit 1,
+// the config untouched. Anything else still prints its stack and exits 1, as
+// Node's default does. The server (no command, or `server`) installs its crash
+// log instead.
+if (command && !command.startsWith('-') && command !== 'server') {
+  process.on('uncaughtException', (/** @type {any} */ err) => {
+    console.error(err?.configLock ? `Error: ${err.message}` : (err?.stack || String(err)));
+    process.exit(1);
+  });
+}
 
 switch (command) {
   case 'server':
@@ -598,7 +609,44 @@ async function serverCommand() {
   accountManager.onAccountError((account) => { credentialSync.onAccountError(account).catch(() => {}); });
 
   // Persist refreshed tokens back to config (re-read from disk to avoid clobbering
-  // accounts added externally, e.g. by `teamclaude import` while server is running)
+  // accounts added externally, e.g. by `teamclaude import` while server is running).
+  // Upstream has already invalidated the old refresh token, so a write the config
+  // lock refuses (or a file that cannot be written) is retried until it lands,
+  // with the latest tokens per account, instead of being dropped.
+  const tokenWriter = createRetryingWriter((/** @type {any} */ account, /** @type {any} */ newTokens) => atomicConfigUpdate(diskConfig => {
+    // Pick up any new accounts from disk so the running fleet serves them
+    // (only add, don't refresh credentials — we're about to write the authoritative tokens)
+    const removed = removedAccountIds(config);
+    for (const diskAcct of diskConfig.accounts) {
+      // A row the TUI is in the middle of removing is not a new account (#422).
+      if (diskAcct?.id && removed.has(diskAcct.id)) continue;
+      const known = config.accounts.some(a => sameIdentity(a, diskAcct));
+      if (!known) {
+        // Same object into both lists, so the account carries its entry's id;
+        // ensureAccountIds first, in case the entry brought in one this list
+        // already uses. See the matching add in sync-accounts.js.
+        config.accounts.push(diskAcct);
+        ensureAccountIds(config.accounts);
+        accountManager.addAccount(diskAcct);
+      }
+    }
+    // By entry id only — the index may have shifted, and identity is not
+    // one-to-one (see findConfigAccount). No row: nothing is written.
+    const cfgIdx = findConfigAccount(diskConfig, account);
+    if (cfgIdx >= 0) {
+      diskConfig.accounts[cfgIdx].accessToken = newTokens.accessToken;
+      diskConfig.accounts[cfgIdx].refreshToken = newTokens.refreshToken;
+      diskConfig.accounts[cfgIdx].expiresAt = newTokens.expiresAt;
+      // With the token it describes: the date the manager settled on for this
+      // refresh token, or no key when it knows none.
+      setRefreshTokenExpiry(diskConfig.accounts[cfgIdx], newTokens.refreshTokenExpiresAt);
+    } else {
+      // Said out loud: the account keeps serving on the new token, so nothing
+      // else shows that the file still holds the old one until a restart
+      // fails on it.
+      console.error(`[TeamClaude] Refreshed token for "${safeLine(account.name, 64)}" not saved: no row in ${getConfigPath()} carries its entry id`);
+    }
+  }), { describe: (/** @type {any} */ account) => `the refreshed token of "${safeLine(account.name, 64)}"` });
   accountManager.onTokenRefresh((idx, newTokens) => {
     const account = accountManager.accounts[idx];
     if (!account) return;
@@ -607,40 +655,7 @@ async function serverCommand() {
     // keeps what it had; the disk write below is unaffected either way, since it
     // resolves its own row through findConfigAccount rather than this pairing.
     syncRefreshedTokens(config.accounts, accountManager.accounts, idx, newTokens);
-    atomicConfigUpdate(diskConfig => {
-      // Pick up any new accounts from disk so the running fleet serves them
-      // (only add, don't refresh credentials — we're about to write the authoritative tokens)
-      const removed = removedAccountIds(config);
-      for (const diskAcct of diskConfig.accounts) {
-        // A row the TUI is in the middle of removing is not a new account (#422).
-        if (diskAcct?.id && removed.has(diskAcct.id)) continue;
-        const known = config.accounts.some(a => sameIdentity(a, diskAcct));
-        if (!known) {
-          // Same object into both lists, so the account carries its entry's id;
-          // ensureAccountIds first, in case the entry brought in one this list
-          // already uses. See the matching add in sync-accounts.js.
-          config.accounts.push(diskAcct);
-          ensureAccountIds(config.accounts);
-          accountManager.addAccount(diskAcct);
-        }
-      }
-      // By entry id only — the index may have shifted, and identity is not
-      // one-to-one (see findConfigAccount). No row: nothing is written.
-      const cfgIdx = findConfigAccount(diskConfig, account);
-      if (cfgIdx >= 0) {
-        diskConfig.accounts[cfgIdx].accessToken = newTokens.accessToken;
-        diskConfig.accounts[cfgIdx].refreshToken = newTokens.refreshToken;
-        diskConfig.accounts[cfgIdx].expiresAt = newTokens.expiresAt;
-        // With the token it describes: the date the manager settled on for this
-        // refresh token, or no key when it knows none.
-        setRefreshTokenExpiry(diskConfig.accounts[cfgIdx], newTokens.refreshTokenExpiresAt);
-      } else {
-        // Said out loud: the account keeps serving on the new token, so nothing
-        // else shows that the file still holds the old one until a restart
-        // fails on it.
-        console.error(`[TeamClaude] Refreshed token for "${safeLine(account.name, 64)}" not saved: no row in ${getConfigPath()} carries its entry id`);
-      }
-    }).catch(err => console.error(`[TeamClaude] Failed to save refreshed token: ${err.message}`));
+    tokenWriter.write(account, newTokens);
     // And to the credential store, when signed in. Not awaited: the disk
     // write above is the one that must land; the store follows.
     credentialSync.onLocalTokens(idx, newTokens).catch(() => {});

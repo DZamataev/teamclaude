@@ -186,14 +186,8 @@ test('a lock left by a dead process is broken, not waited on forever', async () 
 
 // The dangerous mistake in the other direction: breaking a lock whose owner is
 // merely slow loses the very write the lock protects. A live holder is waited
-// on for its whole turn inside the staleness window, rather than for a flat
-// couple of seconds.
-//
-// Inside that window only. Past LOCK_STALE_MS the age rule takes the lock from
-// a holder that is still running — upstream's behaviour, unchanged here — so a
-// critical section slower than the window can still lose its write. That is a
-// property of the protocol, not of this change, and the name below says
-// "inside the window" rather than "never" because of it.
+// on for its whole turn, rather than for a flat couple of seconds, and is never
+// broken by its age (config-lock-file.test.js covers the budget running out).
 test('a live holder is waited on for its turn, not cut off after a flat budget', async () => {
   await withConfigDir(async ({ cfg, path }) => {
     await cfg.saveConfig({ proxy: { port: 1 }, accounts: [] });

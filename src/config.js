@@ -1,5 +1,5 @@
 import { readFile, open, mkdir, chmod, rename, unlink, realpath } from 'node:fs/promises';
-import { openSync, writeSync, closeSync, readFileSync, statSync, existsSync } from 'node:fs';
+import { openSync, writeSync, closeSync, readFileSync, statSync, existsSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -272,163 +272,340 @@ export async function loadOrCreateConfig() {
 // that clients outside this package can honour it with no shared code:
 //
 //   path     <configPath>.lock
-//   acquire  open(O_CREAT|O_EXCL, 0600), then write {"pid":<pid>,"at":<ms epoch>}
-//   stale    the pid no longer alive, or `at` older than 10 s: break it and retry.
-//            Breaking is serialised by a second exclusive file, `<lock>.steal`,
-//            and re-checks staleness while holding it, so two waiters that both
-//            judged the old lock stale cannot both unlink (the slower one would
-//            remove the fresh lock the faster one just took). A `.steal` file
-//            older than 10 s is a crashed breaker's and is removed. This
-//            narrows the race, it does not close it: a live holder past 10 s
-//            can release, and a third party can take the lock, between the
-//            re-judge and the unlink; with three or more waiters, removing a
-//            crashed guard races the same way. Only writers that honour the
-//            guard are excluded. A stale lock that cannot be removed (EPERM, a
-//            read-only mount) is waited on like a live one, never spun on.
-//   busy     poll every 25 ms while the holder is alive and turns keep changing
-//   release  unlink
+//   acquire  open(O_CREAT|O_EXCL, 0600), then write {"pid":<pid>,"at":<ms epoch>,
+//            "token":<random hex>}. The exact text is the holder's identity.
+//   live     the pid answers kill(pid, 0) on this host (or EPERM: it exists and
+//            is another user's). A live holder is never broken, however old.
+//   stale    the pid is gone (ESRCH): broken on the next poll. Only a lock whose
+//            pid cannot be judged — no valid pid, an empty or garbled file, a
+//            kill() error other than ESRCH/EPERM — is judged by age instead
+//            (`at`, else the file's mtime, older than 10 s).
+//   break    serialised by a second exclusive file, `<lock>.steal`, written the
+//            same way. Under it the breaker re-reads the lock and removes it
+//            only if it is still the exact text it judged stale. A guard is
+//            itself abandoned by the same rule (dead pid, or unjudgeable and
+//            old) and is then removed only if it is still the text judged.
+//   busy     poll every 25 ms. Any change of holder restarts the wait; one
+//            holder unchanged for 20 s (TEAMCLAUDE_CONFIG_LOCK_WAIT_MS) fails
+//            the write with an error naming the lock — never a write without
+//            the lock. A stale lock that cannot be removed (EPERM, a read-only
+//            mount) is waited on the same way, never spun on.
+//   release  unlink, only if the lock still holds this writer's own text.
 //
-// A writer must never hang on a lock, so a holder that neither finishes nor
-// goes stale is abandoned after twice the staleness window (or
-// TEAMCLAUDE_CONFIG_LOCK_WAIT_MS) and the config is
-// written without the lock, with one warning line.
+// Failing to create the lock for any reason other than contention (EACCES,
+// EROFS, ENOSPC) fails the write too. A CLI command therefore exits with the
+// error and the config untouched; the server's token writes keep the rotated
+// credential in memory and retry until one lands (createRetryingWriter).
 //
-// The 2 s cap that used to live here bounded the WHOLE wait, which is the one
-// shape it must not: N writers of one file take N turns by construction, so a
-// queue that is working perfectly pushes the writers at the back past any fixed
-// total. Measured on a queue of eight short holders, seven updates were silently
-// dropped — the lost rotated token this lock exists to prevent, now with a
-// warning line attached. The budget is therefore per HOLDER: a live holder is
-// waited on, and any change of holder is progress.
+// Every "remove only if still the same" is a read followed by an unlink, two
+// system calls with nothing atomic between them, so it narrows races rather
+// than closing them. What remains: a process can remove an abandoned guard,
+// and another create a fresh one, between a third process's read and unlink
+// of that guard; two breakers can then run at once, and a successor's lock
+// is lost only if, in addition, it is created inside one breaker's own
+// read-then-unlink of the dead lock. A pid that crashed and was reused by an
+// unrelated process looks live, so its lock is waited out and the writers
+// fail until the file is deleted by hand. A pid recorded on another host (a
+// shared or network filesystem) is judged against this host's processes,
+// which is meaningless: concurrent writers on several hosts are unsupported.
+// Writers that ignore the protocol are not excluded at all.
+//
+// The budget is per HOLDER, not for the whole wait: N writers of one file take
+// N turns by construction, so a fixed total pushes the writers at the back of a
+// queue that is working perfectly past it. Measured on a queue of eight short
+// holders under the old flat 2 s cap, seven updates were dropped.
 const LOCK_STALE_MS = 10_000;
 const LOCK_POLL_MS = 25;
+
+/** The `code` of the error a write fails with when one holder kept the lock
+ * past the per-holder budget. */
+export const CONFIG_LOCK_BUSY = 'ECONFIGLOCKED';
 
 /** The per-holder wait budget, read per acquisition: TEAMCLAUDE_CONFIG_LOCK_WAIT_MS
  * overrides twice the staleness window for a deployment whose writers are known
  * to hold the lock longer (and lets a test pick a budget its assertions do not
- * race). It bounds how long ONE live holder is waited on, never the queue. */
+ * race). It bounds how long ONE holder is waited on, never the queue. */
 function lockWaitMs() {
   const env = Number(envVar('CONFIG_LOCK_WAIT_MS'));
   return env > 0 ? env : LOCK_STALE_MS * 2;
 }
 
-// Identity of the current holder, for telling "someone else took their turn"
-// from "the same process is still sitting here". Null when the lock is gone or
-// says nothing about who holds it.
-/** @param {string} lockPath */
-function lockHolder(lockPath) {
-  try {
-    const { pid, at } = JSON.parse(readFileSync(lockPath, 'utf8'));
-    return `${pid}:${at}`;
-  } catch {
-    return null;
-  }
+/** A fresh lock or guard body: its text is the writer's identity. */
+function lockRecord() {
+  return JSON.stringify({ pid: process.pid, at: Date.now(), token: randomBytes(8).toString('hex') });
 }
 
-function lockIsStale(lockPath) {
-  let pid, at;
+/**
+ * Create `path` exclusively with `text`. A failed write removes the file it
+ * created, so no empty lock is left behind for others to age out.
+ * @param {string} path
+ * @param {string} text
+ */
+function createExclusive(path, text) {
+  const fd = openSync(path, 'wx', 0o600);
   try {
-    ({ pid, at } = JSON.parse(readFileSync(lockPath, 'utf8')));
+    writeSync(fd, text);
   } catch (err) {
-    if (err.code === 'ENOENT') return false; // released under us; the retry takes it
-    // Empty or garbled: the holder is between its open and its write, or died
-    // there. Only the file's age can tell those apart.
-    try { return Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS; } catch { return false; }
+    closeSync(fd);
+    try { unlinkSync(path); } catch { /* best effort */ }
+    throw err;
   }
-  // Liveness first. A process that is gone is stale whatever the clock says, so
-  // a crashed holder is cleared on the next poll instead of after the window.
+  closeSync(fd);
+}
+
+/**
+ * Judge a lock or guard file. null when it is gone. `text` is null when the
+ * file exists but cannot be read, which is never judged stale.
+ * @param {string} path
+ * @returns {{ text: string|null, stale: boolean, pid: number|null } | null}
+ */
+function judgeLockFile(path) {
+  let text;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') return null;
+    // A directory or a file we may not read cannot be judged; a lock path that
+    // is a non-empty directory reads as garbled below, so try its age.
+    if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'EISDIR') return { text: null, stale: false, pid: null };
+    text = '';
+  }
+  /** @type {any} */
+  let record = null;
+  try { record = JSON.parse(text); } catch { /* empty or garbled */ }
+  const pid = record?.pid;
   if (Number.isInteger(pid) && pid > 0) {
-    try { process.kill(pid, 0); } catch (err) { if (err.code === 'ESRCH') return true; }
+    try {
+      process.kill(pid, 0);
+      return { text, stale: false, pid };
+    } catch (err) {
+      const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+      if (code === 'ESRCH') return { text, stale: true, pid };
+      if (code === 'EPERM') return { text, stale: false, pid };
+    }
   }
-  return Date.now() - at > LOCK_STALE_MS;
+  // No pid this host can judge: the holder is between its open and its write,
+  // died there, or wrote something else. Only the age can tell.
+  let at = typeof record?.at === 'number' ? record.at : null;
+  if (at == null) {
+    try { at = statSync(path).mtimeMs; } catch { return null; }
+  }
+  return { text, stale: Date.now() - at > LOCK_STALE_MS, pid: null };
 }
 
-/** Break a stale lock. True when this caller attempted the break and should
- * retry the acquire at once; false when another waiter holds the break guard
- * (or the lock turned out live), so the caller should poll as for a busy lock.
- * @param {string} lockPath
- * @returns {Promise<boolean>} */
-async function breakStaleLock(lockPath) {
-  const guardPath = `${lockPath}.steal`;
+/**
+ * Remove `path` only if it still holds `text`. Synchronous so nothing of this
+ * process runs between the read and the unlink (see the protocol comment for
+ * what other processes still can do there).
+ * @param {string} path
+ * @param {string} text
+ * @returns {'removed'|'gone'|'changed'|'failed'}
+ */
+function removeIfSame(path, text) {
+  let now;
   try {
-    closeSync(openSync(guardPath, 'wx', 0o600));
+    now = readFileSync(path, 'utf8');
   } catch (err) {
-    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'EEXIST') {
-      // A breaker holds it for microseconds; one this old crashed holding it.
-      try { if (Date.now() - statSync(guardPath).mtimeMs > LOCK_STALE_MS) await unlink(guardPath); } catch { /* released under us */ }
-    }
+    const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+    if (code === 'ENOENT') return 'gone';
+    if (code !== 'EISDIR') return 'failed';
+    now = '';
+  }
+  if (now !== text) return 'changed';
+  try {
+    unlinkSync(path);
+    return 'removed';
+  } catch (err) {
+    return /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT' ? 'gone' : 'failed';
+  }
+}
+
+/** Break a stale lock whose text was `judged`. True when the lock is gone and
+ * the caller should retry the acquire at once; false when another breaker holds
+ * the guard, the lock changed or turned out live, or it cannot be removed, so
+ * the caller polls as for a busy lock.
+ * @param {string} lockPath
+ * @param {string} judged
+ * @returns {boolean} */
+function breakStaleLock(lockPath, judged) {
+  const guardPath = `${lockPath}.steal`;
+  const guardText = lockRecord();
+  try {
+    createExclusive(guardPath, guardText);
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'EEXIST') throw err;
+    // Another breaker holds it for microseconds; one that died holding it left
+    // it behind, and its own record says so.
+    const guard = judgeLockFile(guardPath);
+    if (guard?.stale && guard.text != null) removeIfSame(guardPath, guard.text);
     return false;
   }
   try {
     // Re-judge under the guard: the lock we saw may have been replaced since.
-    if (!lockIsStale(lockPath)) return false;
-    // Retry at once only if the lock is really gone; a stale lock we cannot
-    // remove (EPERM, EBUSY) must fall back to the wait budget, not spin.
-    try { await unlink(lockPath); } catch (err) { return /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT'; }
-    return true;
+    const lock = judgeLockFile(lockPath);
+    if (!lock) return true;
+    if (lock.text !== judged || !lock.stale) return false;
+    const removed = removeIfSame(lockPath, judged);
+    return removed === 'removed' || removed === 'gone';
   } finally {
-    await unlink(guardPath).catch(() => {});
+    removeIfSame(guardPath, guardText);
   }
 }
 
-/** True when the lock is ours; false when we gave up and proceed without it. */
+/**
+ * @param {string} message
+ * @param {string} code
+ * @param {unknown} [cause]
+ */
+function configLockError(message, code, cause) {
+  const err = /** @type {NodeJS.ErrnoException & { configLock: true }} */ (new Error(message, cause ? { cause } : undefined));
+  err.code = code;
+  err.configLock = true;
+  return err;
+}
+
+/** Take the lock; resolves with this writer's lock text, or rejects — busy past
+ * the budget, or the lock cannot be created at all. Never proceeds without it.
+ * @param {string} lockPath
+ * @returns {Promise<string>} */
 async function acquireConfigLock(lockPath) {
   const waitMs = lockWaitMs();
-  let heldBy = null;
+  /** @type {string|null|undefined} */
+  let heldBy;
   let heldSince = Date.now();
   for (;;) {
+    const text = lockRecord();
     try {
-      const fd = openSync(lockPath, 'wx', 0o600);
-      try { writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() })); } finally { closeSync(fd); }
-      return true;
+      createExclusive(lockPath, text);
+      return text;
     } catch (err) {
-      if (err.code !== 'EEXIST') {
-        console.error(`[TeamClaude] Cannot create ${lockPath} (${err.code || err.message}); writing the config without it`);
-        return false;
+      const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+      if (code !== 'EEXIST') {
+        throw configLockError(`Cannot create ${lockPath} (${code || /** @type {Error} */ (err).message}); the config was not written`, code || 'EIO', err);
       }
     }
-    if (lockIsStale(lockPath) && await breakStaleLock(lockPath)) continue;
-    const holder = lockHolder(lockPath);
-    if (holder !== heldBy) {
+    const lock = judgeLockFile(lockPath);
+    if (!lock) continue; // released between our create and our read
+    if (lock.stale && lock.text != null) {
+      try {
+        if (breakStaleLock(lockPath, lock.text)) continue;
+      } catch (err) {
+        const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+        throw configLockError(`Cannot create ${lockPath}.steal (${code || /** @type {Error} */ (err).message}); the config was not written`, code || 'EIO', err);
+      }
+    }
+    if (lock.text !== heldBy) {
       // The queue advanced: a new holder gets its own budget.
-      heldBy = holder;
+      heldBy = lock.text;
       heldSince = Date.now();
     } else if (Date.now() - heldSince > waitMs) {
-      // One holder, alive (or stale but not removable), past the budget
-      // without the stale rule clearing it: waiting is no longer bounded by
-      // anything. Degrade rather than hang.
-      console.error(`[TeamClaude] ${lockPath} is still held by another process after ${Date.now() - heldSince}ms; writing the config without it`);
-      return false;
+      const who = lock.pid ? `process ${lock.pid}` : 'another process';
+      throw configLockError(
+        `${lockPath} has been held by ${who} for ${Date.now() - heldSince}ms; the config was not written. `
+        + 'If no teamclaude command is running, delete that file and try again.',
+        CONFIG_LOCK_BUSY,
+      );
     }
     await new Promise(resolve => setTimeout(resolve, LOCK_POLL_MS));
   }
 }
 
 // One queue per lock path inside this process: same-process callers (the TUI
-// saving while a token refresh runs) would otherwise spin against their own
-// live lock file for the whole per-holder budget.
+// saving while a token refresh runs) would otherwise wait on their own live
+// lock file for the whole per-holder budget, and then fail.
 const lockQueues = new Map();
 
 /**
  * Run `fn` while holding the advisory lock for `configPath` (protocol above).
  * Same-process callers are queued; other processes are held off by the file.
+ * `fn` never runs without the lock: a lock that cannot be had rejects instead.
  * The lock is released whether `fn` resolves or throws.
+ * @template T
+ * @param {string} configPath
+ * @param {() => T | Promise<T>} fn
+ * @returns {Promise<T>}
  */
 export function withConfigLock(configPath, fn) {
   const lockPath = `${configPath}.lock`;
   const run = async () => {
     await mkdir(dirname(lockPath), { recursive: true });
-    const held = await acquireConfigLock(lockPath);
+    const ours = await acquireConfigLock(lockPath);
     try {
       return await fn();
     } finally {
-      if (held) await unlink(lockPath).catch(() => {});
+      const released = removeIfSame(lockPath, ours);
+      if (released === 'changed') console.error(`[TeamClaude] ${lockPath} was replaced while this process held it; left the newer lock in place`);
     }
   };
   const prev = lockQueues.get(lockPath) || Promise.resolve();
   const result = prev.then(run, run);
   lockQueues.set(lockPath, result.then(() => {}, () => {}));
   return result;
+}
+
+/**
+ * A writer for values that must reach the config eventually — a rotated
+ * refresh token above all, which upstream has already invalidated the old one
+ * for. `write(key, value)` records `value` as the latest for `key` and makes
+ * sure one loop per key persists it with `persist(key, value)`. A failure (the
+ * lock busy past its budget, an unwritable file) is retried with backoff
+ * rather than dropping the value, with one warning per episode and a line when
+ * it lands. A newer value replaces a pending one, so an older value never lands
+ * after a newer. Resolves when the latest value for the key has been written.
+ * @template K, V
+ * @param {(key: K, value: V) => Promise<unknown>} persist
+ * @param {{ delaysMs?: number[], sleep?: (ms: number) => Promise<unknown>, log?: (line: string) => void, describe?: (key: K) => string }} [options]
+ */
+export function createRetryingWriter(persist, {
+  delaysMs = [1_000, 2_000, 5_000, 10_000, 30_000],
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  log = line => console.error(line),
+  describe = key => String(key),
+} = {}) {
+  /** @type {Map<K, V>} */
+  const latest = new Map();
+  /** @type {Map<K, Promise<void>>} */
+  const running = new Map();
+  /** @param {K} key */
+  async function loop(key) {
+    let failures = 0;
+    for (;;) {
+      const value = /** @type {V} */ (latest.get(key));
+      try {
+        await persist(key, value);
+        if (latest.get(key) === value) {
+          // Both in the same tick as the check, so a write() arriving after
+          // this point starts a loop of its own.
+          latest.delete(key);
+          running.delete(key);
+          if (failures) log(`[TeamClaude] Saved ${describe(key)} after ${failures} failed ${failures === 1 ? 'attempt' : 'attempts'}`);
+          return;
+        }
+        // A newer value arrived during the write: write that one too, at once.
+      } catch (err) {
+        if (failures === 0) log(`[TeamClaude] Could not save ${describe(key)} yet (${/** @type {Error} */ (err).message}); kept in memory, retrying`);
+        failures += 1;
+        await sleep(delaysMs[Math.min(failures - 1, delaysMs.length - 1)]);
+      }
+    }
+  }
+  return {
+    /**
+     * @param {K} key
+     * @param {V} value
+     * @returns {Promise<void>}
+     */
+    write(key, value) {
+      latest.set(key, value);
+      let pending = running.get(key);
+      if (!pending) {
+        // loop() yields at its first await, before it can delete this entry.
+        pending = loop(key);
+        running.set(key, pending);
+      }
+      return pending;
+    },
+  };
 }
 
 export async function saveConfig(config) {
@@ -497,7 +674,7 @@ export function loadConfigPersistingIds() {
  * reads again and writes the ids under the lock. Loading through
  * loadConfigPersistingIds alone would take the lock on every run, and a command
  * that writes nothing would wait out another writer's hold on it (the
- * per-holder budget, and its warning). null when there is no file.
+ * per-holder budget, and then fail). null when there is no file.
  */
 export async function loadConfigEnsuringIds() {
   let raw;

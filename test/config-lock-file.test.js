@@ -2,9 +2,11 @@ import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, readdir, writeFile, utimes } from 'node:fs/promises';
-import { mkdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // The staleness window from src/config.js's documented lock protocol. Restated
 // here rather than imported: this file is the protocol's test, so it should
@@ -17,8 +19,9 @@ const LOCK_STALE_MS = 10_000;
 // rotated refresh token — which costs a re-login. Writers therefore hold an
 // advisory lock file, `<config>.lock`, across the read-modify-write. These pin
 // the protocol other clients interoperate with: exclusive create, a JSON body
-// of {pid, at}, staleness by age or dead pid, a bounded wait, and that the lock
-// is advisory — a writer that cannot get it still writes.
+// of {pid, at, token}, a live holder never broken, a dead one broken at once,
+// age only for a pid that cannot be judged, removal only of the file judged,
+// and a bounded wait that fails the write rather than writing without the lock.
 
 // `lockWaitMs` is the wait budget for the run, when a test's assertions depend
 // on it: a test that must observe a release before the budget runs out gets a
@@ -44,14 +47,14 @@ async function withConfigDir(fn, { lockWaitMs = null } = {}) {
   }
 }
 
-// The bypass warning is the one observable difference between a write that
-// waited for the holder and one that gave up on it.
+// Anything the lock code says about the lock file (a replaced lock, say): a
+// write that went through cleanly says nothing.
 function captureBypassWarnings() {
   const warnings = [];
   const origError = console.error;
   console.error = (...args) => {
     const line = args.join(' ');
-    if (/is still held by another process/.test(line)) warnings.push(line);
+    if (/\.lock\b/.test(line)) warnings.push(line);
     else origError(...args);
   };
   return { warnings, restore: () => { console.error = origError; } };
@@ -79,15 +82,21 @@ test('two concurrent atomicConfigUpdate calls both land', async () => {
   });
 });
 
-test('a lock older than 10 s is broken even though its pid is alive', async () => {
-  await withConfigDir(async ({ dir, cfg, path, lockPath }) => {
-    await writeFile(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 60_000 }));
-    const { warnings, restore } = captureBypassWarnings();
-    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); }
-    assert.deepEqual(warnings, [], 'a stale lock is broken, not waited out and bypassed');
-    assert.deepEqual(await readJson(path), { fresh: true });
-    assert.deepEqual(await readdir(dir), ['teamclaude.json'], 'the stale lock is gone');
-  });
+test('a live holder is never broken by its age: the write fails at the budget and leaves everything as it was', async () => {
+  await withConfigDir(async ({ cfg, path, lockPath }) => {
+    // Old by a minute, and the pid is alive (ours): a slow holder, not a dead one.
+    const body = JSON.stringify({ pid: process.pid, at: Date.now() - 60_000 });
+    await writeFile(lockPath, body);
+    const before = await readFile(path, 'utf-8');
+    let ran = false;
+    await assert.rejects(
+      cfg.atomicConfigUpdate(() => { ran = true; }),
+      (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY && /held by process \d+ .*the config was not written/.test(err.message),
+    );
+    assert.equal(ran, false, 'the mutator never ran without the lock');
+    assert.equal(await readFile(path, 'utf-8'), before, 'the config is untouched');
+    assert.equal(await readFile(lockPath, 'utf-8'), body, 'the live holder\'s lock is left alone');
+  }, { lockWaitMs: 200 });
 });
 
 test('a fresh lock whose pid is dead is broken', async () => {
@@ -158,65 +167,101 @@ test('the lock is released after a success and after a throwing mutator', async 
   });
 });
 
-test('a lock held past the staleness window is taken over, and the write still lands', async () => {
-  await withConfigDir(async ({ cfg, path, lockPath }) => {
-    // Fresh, and the pid is alive (ours), so nothing lets a writer break it
-    // immediately — the liveness check says someone is working.
-    const body = { pid: process.pid, at: Date.now() };
-    await writeFile(lockPath, JSON.stringify(body));
-    const { warnings, restore } = captureBypassWarnings();
-    try {
-      const started = Date.now();
-      await cfg.saveConfig({ fresh: true });
-      const waited = Date.now() - started;
-      // The waiter sits through the staleness window rather than the old flat
-      // 2 s budget: a writer queued behind real work must not be failed for
-      // being second. Past that window the holder is stale by the documented
-      // rule and its turn is taken, so nothing hangs either.
-      assert.ok(
-        waited >= LOCK_STALE_MS * 0.9 && waited < LOCK_STALE_MS * 2,
-        `waited for the staleness window, not a flat budget (waited ${waited}ms)`,
-      );
-    } finally {
-      restore();
-    }
-    assert.deepEqual(await readJson(path), { fresh: true }, 'the write still landed');
-    // Taken over rather than bypassed: the write happened UNDER the lock, so a
-    // third writer arriving now queues behind it instead of racing it.
-    assert.deepEqual(warnings, [], 'a stale takeover is the normal path, not a warning');
-  });
-});
+test('a lock whose pid cannot be judged is broken by its age, and only then', async () => {
+  await withConfigDir(async ({ dir, cfg, path, lockPath }) => {
+    // No pid at all: only `at` can say whether the holder is gone.
+    await writeFile(lockPath, JSON.stringify({ at: Date.now() - LOCK_STALE_MS - 1_000 }));
+    await cfg.saveConfig({ fresh: true });
+    assert.deepEqual(await readJson(path), { fresh: true });
+    assert.deepEqual(await readdir(dir), ['teamclaude.json'], 'the old unjudgeable lock is gone');
 
-
-test('a lock that stays held past the wait budget is bypassed with one warning, and left in place', async () => {
-  // A short budget: what is asserted is that the writer waited at least that
-  // long and then gave up with one warning. How much later it actually ran is
-  // the scheduler's, not the code's, so no upper bound.
-  await withConfigDir(async ({ cfg, path, lockPath }) => {
-    // Fresh, and the pid is alive (ours), so nothing lets a writer break it
-    // immediately — the liveness check says someone is working.
-    const body = { pid: process.pid, at: Date.now() };
-    await writeFile(lockPath, JSON.stringify(body));
-    const { warnings, restore } = captureBypassWarnings();
-    try {
-      const started = Date.now();
-      await cfg.saveConfig({ fresh: true });
-      const waited = Date.now() - started;
-      assert.ok(waited >= 200, `gave up no sooner than the budget (waited ${waited}ms)`);
-    } finally {
-      restore();
-    }
-    assert.deepEqual(await readJson(path), { fresh: true }, 'the write still landed');
-    assert.equal(warnings.length, 1, warnings.join('\n'));
-    assert.match(warnings[0], /teamclaude\.json\.lock is still held by another process after \d+ms/);
-    assert.deepEqual(await readJson(lockPath), body, 'the other holder\'s lock was not touched');
+    const young = JSON.stringify({ at: Date.now() });
+    await writeFile(lockPath, young);
+    await assert.rejects(cfg.saveConfig({ again: true }), (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY);
+    assert.equal(await readFile(lockPath, 'utf-8'), young, 'a young one is waited on, not broken');
+    assert.deepEqual(await readJson(path), { fresh: true });
   }, { lockWaitMs: 200 });
 });
 
-// A reader with nothing to write takes no lock: loadConfigEnsuringIds decides
-// on a read taken without it, and only a file missing an id goes to the lock.
-// Under a lock that stays held, a reader that took it would give up after the
-// budget with the bypass warning.
+// A writer releases only its own lock. If the file at the lock path is not the
+// one it created by then, a later holder's lock is standing there, and removing
+// it would let a third writer in beside that holder.
+test('release leaves a successor\'s lock in place', async () => {
+  await withConfigDir(async ({ cfg, lockPath }) => {
+    const successor = JSON.stringify({ pid: process.pid, at: Date.now(), token: 'successor' });
+    const lines = [];
+    const origError = console.error;
+    console.error = (...args) => { lines.push(args.join(' ')); };
+    try {
+      await cfg.atomicConfigUpdate(() => {
+        unlinkSync(lockPath);
+        writeFileSync(lockPath, successor, { flag: 'wx' });
+      });
+    } finally {
+      console.error = origError;
+    }
+    assert.equal(await readFile(lockPath, 'utf-8'), successor, 'the successor\'s lock survives our release');
+    assert.ok(lines.some(line => /was replaced while this process held it/.test(line)), lines.join('\n'));
+  });
+});
+
+test('a lock that stays held past the wait budget fails the write; nothing is written beside it', async () => {
+  // A short budget: what is asserted is that the writer waited at least that
+  // long and then refused. How much later it actually returned is the
+  // scheduler's, not the code's, so no upper bound.
+  await withConfigDir(async ({ cfg, path, lockPath }) => {
+    const body = JSON.stringify({ pid: process.pid, at: Date.now() });
+    await writeFile(lockPath, body);
+    const started = Date.now();
+    await assert.rejects(cfg.saveConfig({ fresh: true }), (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY && err.configLock === true);
+    const waited = Date.now() - started;
+    assert.ok(waited >= 200, `gave up no sooner than the budget (waited ${waited}ms)`);
+    assert.deepEqual(await readJson(path), { proxy: { port: 1, apiKey: 'tc-test' }, upstreamProxy: false, accounts: [] }, 'nothing was written');
+    assert.equal(await readFile(lockPath, 'utf-8'), body, 'the other holder\'s lock was not touched');
+  }, { lockWaitMs: 200 });
+});
+
+test('a lock that cannot be created for any reason but contention fails the write', { skip: process.getuid?.() === 0 }, async () => {
+  await withConfigDir(async ({ dir, cfg, path }) => {
+    const before = await readFile(path, 'utf-8');
+    chmodSync(dir, 0o500);
+    try {
+      let ran = false;
+      await assert.rejects(
+        cfg.atomicConfigUpdate(() => { ran = true; }),
+        (/** @type {any} */ err) => err.code === 'EACCES' && err.configLock === true && /the config was not written/.test(err.message),
+      );
+      assert.equal(ran, false, 'the mutator never ran without the lock');
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    assert.equal(await readFile(path, 'utf-8'), before);
+  });
+});
+
+// The CLI's side of a busy lock: one line naming the lock, exit 1, config untouched.
+test('a CLI write behind a lock held past the budget exits 1 with the lock named, and writes nothing', async () => {
+  await withConfigDir(async ({ path, lockPath }) => {
+    const body = JSON.stringify({ pid: process.pid, at: Date.now() });
+    await writeFile(lockPath, body);
+    const before = await readFile(path, 'utf-8');
+    const child = spawn(process.execPath, [fileURLToPath(new URL('../src/index.js', import.meta.url)), 'client', 'add', 'laptop'], {
+      env: { ...process.env, TEAMCLAUDE_CONFIG: path, TEAMCLAUDE_CONFIG_LOCK_WAIT_MS: '200' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.stdout.resume();
+    const [code] = await once(child, 'exit');
+    assert.equal(code, 1, stderr);
+    assert.match(stderr, /^Error: .*teamclaude\.json\.lock has been held by process \d+ .*the config was not written/m);
+    assert.doesNotMatch(stderr, /^\s+at /m, 'a refusal, not a stack trace');
+    assert.equal(await readFile(path, 'utf-8'), before);
+    assert.equal(await readFile(lockPath, 'utf-8'), body);
+  });
+});
+
 test('loadConfigEnsuringIds takes no lock on a file that carries every id', async () => {
   await withConfigDir(async ({ cfg, path, lockPath }) => {
     await writeFile(path, JSON.stringify({ proxy: { port: 1, apiKey: 'tc-test' }, upstreamProxy: false, accounts: [{ id: 'a-id', name: 'a', type: 'apikey', apiKey: 'k' }] }));
@@ -243,6 +288,7 @@ test('a waiter that judged a lock stale does not remove the fresh lock a faster 
     // A is a live process that holds the lock and never lets go within the test.
     const holder = spawn(process.execPath, ['-e', 'process.stdin.resume()'], { stdio: ['pipe', 'ignore', 'inherit'] });
     const aBody = { pid: holder.pid, at: Date.now() };
+    let lockAfter;
     const realKill = process.kill;
     let interleaved = false;
     mock.method(process, 'kill', (pid, signal) => {
@@ -253,21 +299,23 @@ test('a waiter that judged a lock stale does not remove the fresh lock a faster 
       }
       return realKill(pid, signal);
     });
-    const { warnings, restore } = captureBypassWarnings();
     let lockDuringUpdate;
+    let outcome;
     try {
-      await cfg.atomicConfigUpdate(async () => {
+      outcome = await cfg.atomicConfigUpdate(async () => {
         lockDuringUpdate = await readFile(lockPath, 'utf-8').catch(err => err.code);
-      });
+      }).then(() => 'written', (/** @type {any} */ err) => err.code);
+      // Read before A goes away: once its pid is dead the lock is fair game.
+      lockAfter = await readFile(lockPath, 'utf-8');
     } finally {
-      restore();
       mock.restoreAll();
       holder.kill();
       await new Promise(resolve => holder.on('exit', resolve));
     }
     assert.ok(interleaved, 'the interleaving point was reached');
-    assert.equal(lockDuringUpdate, JSON.stringify(aBody), 'A\'s fresh lock was left standing, not unlinked by B');
-    assert.equal(warnings.length, 1, 'B waited out the live holder and gave up once: ' + warnings.join('\n'));
+    assert.equal(outcome, cfg.CONFIG_LOCK_BUSY, 'B waited out the live holder and refused');
+    assert.equal(lockDuringUpdate, undefined, 'B never ran its update beside A');
+    assert.equal(lockAfter, JSON.stringify(aBody), 'A\'s fresh lock was left standing, not unlinked by B');
   }, { lockWaitMs: 200 });
 });
 
@@ -286,19 +334,18 @@ test('a steal guard left by a crashed waiter does not block breaking a stale loc
   }, { lockWaitMs: 600_000 });
 });
 
-test('a stale lock that cannot be removed falls back to the wait budget instead of spinning', async () => {
+test('a stale lock that cannot be removed fails the write at the budget instead of spinning', async () => {
   // A non-empty directory at the lock path reads as garbled and old (stale) but
   // unlink refuses it, as it would a stale lock owned by another user in a
-  // sticky directory. The waiter must give up at the budget, not retry forever.
+  // sticky directory. The waiter must give up at the budget, not retry forever,
+  // and must not write beside it.
   await withConfigDir(async ({ cfg, path, lockPath }) => {
     mkdirSync(lockPath);
     writeFileSync(join(lockPath, 'keep'), '');
     const old = new Date(Date.now() - 60_000);
     utimesSync(lockPath, old, old);
-    const { warnings, restore } = captureBypassWarnings();
-    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); }
-    assert.equal(warnings.length, 1, warnings.join('\n'));
-    assert.deepEqual(await readJson(path), { fresh: true }, 'the write still landed');
+    await assert.rejects(cfg.saveConfig({ fresh: true }), (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY);
+    assert.deepEqual(await readJson(path), { proxy: { port: 1, apiKey: 'tc-test' }, upstreamProxy: false, accounts: [] }, 'nothing was written');
     assert.deepEqual(await readdir(lockPath), ['keep'], 'the unremovable lock was left alone');
   }, { lockWaitMs: 200 });
 });
@@ -319,10 +366,95 @@ test('a waiter does not break a stale lock while another waiter holds the break 
       }
       return realKill(pid, signal);
     });
-    const { warnings, restore } = captureBypassWarnings();
-    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); mock.restoreAll(); }
+    try {
+      await assert.rejects(cfg.saveConfig({ fresh: true }), (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY);
+    } finally { mock.restoreAll(); }
     assert.ok(interleaved, 'the interleaving point was reached');
     assert.deepEqual(await readJson(lockPath), body, 'the lock was not broken under the other breaker');
-    assert.equal(warnings.length, 1, warnings.join('\n'));
   }, { lockWaitMs: 200 });
+});
+
+// Two waiters find the same abandoned guard. One removes it and a breaker takes
+// a fresh guard; the other, which judged the abandoned one, must not then remove
+// the fresh one. Forced at the point where the second waiter has read the
+// abandoned guard but not acted: its liveness probe of the guard's dead pid.
+test('a waiter that judged a guard abandoned does not remove the fresh guard another breaker has since taken', async () => {
+  await withConfigDir(async ({ cfg, lockPath }) => {
+    const guardPath = `${lockPath}.steal`;
+    const lockBody = JSON.stringify({ pid: await deadPid(), at: Date.now() });
+    writeFileSync(lockPath, lockBody);
+    const deadGuard = await deadPid();
+    writeFileSync(guardPath, JSON.stringify({ pid: deadGuard, at: Date.now() }));
+    const fresh = JSON.stringify({ pid: process.pid, at: Date.now(), token: 'other-breaker' });
+    const realKill = process.kill;
+    let interleaved = false;
+    mock.method(process, 'kill', (pid, signal) => {
+      if (pid === deadGuard && !interleaved) {
+        interleaved = true;
+        unlinkSync(guardPath);
+        writeFileSync(guardPath, fresh, { flag: 'wx' });
+      }
+      return realKill(pid, signal);
+    });
+    try {
+      await assert.rejects(cfg.saveConfig({ fresh: true }), (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY);
+    } finally { mock.restoreAll(); }
+    assert.ok(interleaved, 'the interleaving point was reached');
+    assert.equal(await readFile(guardPath, 'utf-8'), fresh, 'the other breaker\'s guard survives');
+    assert.equal(await readFile(lockPath, 'utf-8'), lockBody, 'and nobody broke the lock without the guard');
+  }, { lockWaitMs: 200 });
+});
+
+// The server's token writes: a write the lock refuses keeps the value and lands
+// once the lock is free, never an older value after a newer one.
+test('a retrying writer keeps a refused value and lands it once the lock is free', async () => {
+  await withConfigDir(async ({ cfg, path, lockPath }) => {
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }));
+    const log = [];
+    let retries = 0;
+    const writer = cfg.createRetryingWriter(
+      (/** @type {string} */ key, /** @type {string} */ token) => cfg.atomicConfigUpdate(config => { config[key] = token; }),
+      {
+        log: line => log.push(line),
+        // The retry is the mechanism under test, not its pacing: the holder
+        // lets go at the first retry.
+        sleep: async () => { retries += 1; unlinkSync(lockPath); },
+      },
+    );
+    await writer.write('refreshToken', 'rt-2');
+    assert.equal(retries, 1);
+    assert.equal((await readJson(path)).refreshToken, 'rt-2');
+    assert.equal(existsSync(lockPath), false);
+    assert.equal(log.length, 2, log.join('\n'));
+    assert.match(log[0], /Could not save refreshToken yet .*kept in memory, retrying/);
+    assert.match(log[1], /Saved refreshToken after 1 failed attempt/);
+  }, { lockWaitMs: 100 });
+});
+
+test('a retrying writer writes the newest value last, whatever arrives mid-write', async () => {
+  /** @type {string[]} */
+  const persisted = [];
+  /** @type {(() => void)[]} */
+  const gates = [];
+  let failNext = true;
+  const writer = (await import('../src/config.js')).createRetryingWriter(
+    async (/** @type {string} */ _key, /** @type {string} */ value) => {
+      await new Promise(resolve => gates.push(() => resolve(undefined)));
+      if (failNext) { failNext = false; throw new Error('busy'); }
+      persisted.push(value);
+    },
+    { log: () => {}, sleep: async () => {} },
+  );
+  const done = writer.write('a', 'v1');
+  writer.write('a', 'v2'); // during the first, failing attempt
+  gates.shift()?.();
+  await new Promise(resolve => setImmediate(resolve));
+  writer.write('a', 'v3'); // during the retry
+  while (gates.length || persisted.at(-1) !== 'v3') {
+    gates.shift()?.();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await done;
+  assert.equal(persisted.at(-1), 'v3');
+  assert.ok(!persisted.includes('v1'), `a superseded value was written: ${persisted.join(',')}`);
 });
