@@ -50,8 +50,8 @@ function isScopedEntry(entry) {
 }
 
 /**
- * `zuo(limits, allowlist)`: rows in allowlist order after filtering, percent
- * passed through unchanged (the endpoint's 0-100 scale).
+ * `zuo(limits, allowlist)`: rows kept in response order after filtering, the
+ * percent passed through unchanged (the endpoint's 0-100 scale).
  * @param {any} limits
  * @param {string[]} allowlist
  */
@@ -221,6 +221,78 @@ test('a family tie takes the earlier reset of the two terms', () => {
     resets_at: '2026-11-03T01:00:00.493Z',
     scope: { model: { display_name: 'Fable' } },
   }]);
+});
+
+test('overage is compared and weighted raw, then capped at the wire', () => {
+  // 20x own Fable 101% (Wednesday) beats its shared 100% (Monday); the 5x
+  // account's shared week is 60% (Thursday). Pool = (20*1.01 + 5*0.60) / 25
+  // = 0.928, and the governing reset is the own meter's Wednesday, not the
+  // Monday that clamped inputs would have made a tie.
+  const MON = 1793581200000;
+  const WED = 1793754000000;
+  const THU = 1793840400000;
+  const shared = (utilization, resetAt) => ({
+    fiveHour: null,
+    weeklyShared: { utilization, resetAt, source: 'unified7d' },
+    weeklySonnet: { utilization, resetAt, source: 'unified7d' },
+    weeklyFable: { utilization, resetAt, source: 'unified7d' },
+  });
+  const out = oauthUsage({
+    accounts: [
+      {
+        tier: { weight: 20 },
+        sessionWindow: false,
+        weeklyWindow: true,
+        buckets: {
+          ...shared(1.0, MON),
+          weeklyFable: { utilization: 1.01, resetAt: WED, source: 'unified7dFable' },
+        },
+      },
+      { tier: { weight: 5 }, sessionWindow: false, weeklyWindow: true, buckets: shared(0.6, THU) },
+    ],
+    aggregate: {
+      fiveHour: null,
+      weeklyShared: { utilization: 0.92, nextResetAt: MON },
+      weeklySonnet: { utilization: 0.92, nextResetAt: MON },
+      weeklyFable: { utilization: 0.928, nextResetAt: WED },
+    },
+  });
+  assert.deepEqual(out.limits, [{
+    kind: 'weekly_scoped',
+    group: 'weekly',
+    percent: 92.8,
+    resets_at: '2026-11-04T01:00:00.000Z',
+    scope: { model: { display_name: 'Fable' } },
+  }]);
+  assert.deepEqual(out.seven_day, { utilization: 92, resets_at: '2026-11-02T01:00:00.000Z' });
+  assert.equal(out.seven_day_sonnet, null, 'no account meters Sonnet itself');
+});
+
+test('an unrepresentable reset keeps the row and the rest of the response', () => {
+  const sharedReset = 1793667600493;
+  for (const reset of [8.64e15 + 1, Number.MAX_SAFE_INTEGER]) {
+    const out = oauthUsage({
+      accounts: [{
+        tier: { weight: 20 },
+        sessionWindow: true,
+        weeklyWindow: true,
+        buckets: {
+          fiveHour: { utilization: 0.25, resetAt: 1793654400000, source: 'unified5h' },
+          weeklyShared: { utilization: 0.4, resetAt: sharedReset, source: 'unified7d' },
+          weeklySonnet: { utilization: 0.4, resetAt: sharedReset, source: 'unified7d' },
+          weeklyFable: { utilization: 0.8, resetAt: reset, source: 'unified7dFable' },
+        },
+      }],
+      aggregate: {
+        fiveHour: { utilization: 0.25, nextResetAt: 1793654400000 },
+        weeklyShared: { utilization: 0.4, nextResetAt: sharedReset },
+      },
+    });
+    assert.equal(out.limits[0].resets_at, null, `${reset} is not an ISO time`);
+    assert.equal(out.limits[0].percent, 80);
+    assert.deepEqual(out.seven_day, { utilization: 40, resets_at: '2026-11-03T01:00:00.493Z' });
+    assert.doesNotThrow(() => JSON.stringify(out));
+  }
 });
 
 test('percent used floors below 100 and never rounds a near-full window into exhaustion', () => {

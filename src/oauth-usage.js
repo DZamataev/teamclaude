@@ -35,10 +35,17 @@ function percentUsed(value) {
   return Math.min(99.99, Math.floor(clamp01(u) * 10000 + 1e-7) / 100);
 }
 
-/** @param {unknown} ms */
+/**
+ * A reset the client can carry. The pool accepts finite numeric readings
+ * outside JavaScript's Date range, so an unrepresentable one is unknown
+ * (`null`), never an exception that costs the whole response.
+ * @param {unknown} ms
+ */
 function isoReset(ms) {
   const value = Number(ms);
-  return Number.isFinite(value) && value > 0 ? new Date(value).toISOString() : null;
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
 /** @param {any} bucket */
@@ -65,6 +72,8 @@ function statedWindow(bucket, flag, accounts) {
 
 // Backend windows carry the provider's own units, so they never join a fleet
 // aggregate; the same exclusion the account aggregates apply by source.
+// Readings stay raw: overage above 1 is real, and it must win the comparison
+// and the weighting before the wire conversion caps the pool value.
 /** @param {any} bucket */
 function reading(bucket) {
   if (bucket == null || String(bucket.source).startsWith('backend')) return null;
@@ -72,7 +81,7 @@ function reading(bucket) {
   if (!Number.isFinite(utilization)) return null;
   const resetAt = Number(bucket.resetAt);
   return {
-    utilization: clamp01(utilization),
+    utilization,
     resetAt: Number.isFinite(resetAt) && resetAt > 0 ? resetAt : null,
   };
 }
@@ -89,7 +98,8 @@ function earlier(a, b) {
 
 /**
  * Effective pool capacity of one family: per known-weight account the larger
- * of its own family reading and its shared weekly reading, weighted by tier.
+ * of its own family reading and its shared weekly reading, compared raw and
+ * weighted by tier. `percentUsed` caps the final pool value.
  * A row exists only when at least one account has its own meter; the accounts
  * without one still contribute their shared reading.
  * @param {any[]} accounts
