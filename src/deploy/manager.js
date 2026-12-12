@@ -40,9 +40,10 @@ export const TEST_TIMEOUT_MS = 120_000;
 export const SUITE_TIMEOUT_MS = 30 * 60_000;
 export const HEALTH_ATTEMPTS = 20;
 export const HEALTH_INTERVAL_MS = 1_000;
-// The calibrated cap for the candidate suite. One place to change it: the lead
-// fills in the values from verification V, and operators can override them for
-// a single deploy without editing the installed release.
+const HEALTH_PROBE_TIMEOUT_MS = 5_000;
+// The calibrated cap for the candidate suite. These are the values measured on
+// the production-shaped host; a deploy can override either one for its own run
+// through the environment variables below without editing the release.
 export const CANDIDATE_MEMORY_MAX = '800M';
 export const CANDIDATE_SWAP_MAX = '512M';
 export const CANDIDATE_CPU_WEIGHT = 20;
@@ -72,6 +73,41 @@ function defaultRun(command, argv, { cwd, timeoutMs = 30_000, stdio = 'pipe', en
 /** @param {any} result */
 function commandFailed(result) {
   return !result || (result.code ?? result.status) !== 0;
+}
+
+/**
+ * The status payload the proxy writes for a healthy server. The exit code of
+ * the `status` CLI is not enough: a JSON 401 renders as an empty display and
+ * still exits 0.
+ * @param {any} payload
+ */
+function isReadyStatus(payload) {
+  return Boolean(payload) && typeof payload === 'object'
+    && Array.isArray(payload.accounts)
+    && Boolean(payload.server) && typeof payload.server === 'object'
+    && Number.isInteger(payload.server.pid);
+}
+
+/**
+ * @param {any} config
+ * @returns {Promise<boolean>}
+ */
+async function probeProxyHealth(config) {
+  const port = Number(config?.proxy?.port);
+  if (!Number.isInteger(port)) return false;
+  /** @type {Record<string, string>} */
+  const headers = {};
+  if (config.proxy.apiKey) headers['x-api-key'] = config.proxy.apiKey;
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, {
+      headers,
+      signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS),
+    });
+    if (!response.ok) return false;
+    return isReadyStatus(await response.json());
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -310,23 +346,23 @@ export function createDeployManager(dependencies = {}) {
         // runner afterwards reports exit code 0.
         killSignal: 'SIGKILL',
       });
-      if (result?.timedOut) {
-        if (managed) await stopCandidateScope(unit);
-        throw new Error('candidate tests timed out');
-      }
+      // The launcher can exit while workers it started are still alive (an
+      // OOM-killed runner is the common case), so tear the managed scope down
+      // on every outcome — including success — before the home is removed.
+      if (managed) await stopCandidateScope(unit);
+      if (result?.timedOut) throw new Error('candidate tests timed out');
       if (commandFailed(result)) throw new Error(`candidate tests exited ${result?.code ?? result?.status ?? 'unknown'}`);
     } finally {
       await fs.rm(home, { recursive: true, force: true });
     }
   });
 
-  const checkHealth = dependencies.checkHealth || (async (/** @type {any} */ metadata) => {
-    const entry = join(layout.current, 'src', 'index.js');
-    const result = run(metadata.nodePath, [entry, 'status'], {
-      timeoutMs: 10_000,
-      env: { ...process.env, TEAMCLAUDE_CONFIG: metadata.configPath },
-    });
-    return !commandFailed(result);
+  const checkHealth = dependencies.checkHealth || (async () => {
+    try {
+      return await probeProxyHealth(await loadConfig());
+    } catch {
+      return false;
+    }
   });
 
   /** @param {{ remoteUrl: string, ref: string }} request */

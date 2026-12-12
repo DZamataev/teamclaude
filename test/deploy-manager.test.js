@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { existsSync, statSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, basename, dirname } from 'node:path';
 import { createDeployManager } from '../src/deploy/manager.js';
+import { createDeployServiceAdapter } from '../src/deploy/service.js';
 
 const remoteUrl = 'https://github.com/dzamataev/teamclaude.git';
 const oldRelease = '/opt/teamclaude/releases/old';
@@ -770,6 +772,30 @@ test('a failed scope probe does not count as drained', async () => {
   }
 });
 
+test('a nonzero candidate exit still tears down and drains its scope before removing the home', async () => {
+  const f = await candidateFixture({
+    testResult: { code: 2, stdout: '', stderr: 'runner died' },
+    scopeStates: ['active', 'inactive'],
+  });
+  try {
+    await assert.rejects(f.manager.deployRef({ ref: 'master' }), /candidate tests exited 2/);
+    const home = f.observed().options.env.HOME;
+    const unit = `${basename(home)}.scope`;
+    const kill = f.calls.find(call => call.command === 'systemctl' && call.argv[0] === 'kill');
+    assert.deepEqual(kill.argv, ['kill', '--signal=KILL', unit]);
+    const shows = f.calls.filter(call => call.command === 'systemctl' && call.argv[0] === 'show');
+    assert.equal(shows.length, 2);
+    assert.equal(f.sleeps(), 1);
+    assert.ok(f.events.lastIndexOf('run systemctl show') < f.events.indexOf('rm'));
+    assert.equal(f.fx.calls.includes('activateCandidate'), false);
+    assert.equal(f.removals.length, 1);
+    assert.equal(f.removals[0], home);
+    assert.equal(existsSync(home), false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('a failing candidate suite is not retried, never activates, and removes its temp home', async () => {
   const f = await candidateFixture({ testResult: { code: 3, stdout: '', stderr: 'boom' } });
   try {
@@ -778,7 +804,10 @@ test('a failing candidate suite is not retried, never activates, and removes its
       f.calls.filter(call => ['systemd-run', 'choom', 'nice'].includes(call.command)).length,
       1,
     );
-    assert.equal(f.calls.some(call => call.command === 'systemctl' && call.argv[0] === 'kill'), false);
+    const unit = `${basename(f.observed().options.env.HOME)}.scope`;
+    const kill = f.calls.find(call => call.command === 'systemctl' && call.argv[0] === 'kill');
+    assert.deepEqual(kill.argv, ['kill', '--signal=KILL', unit]);
+    assert.ok(f.events.indexOf('run systemctl kill') < f.events.indexOf('rm'));
     assert.equal(f.fx.calls.includes('activateCandidate'), false);
     assert.equal(f.fx.calls.includes('restartService'), false);
     assert.equal(f.fx.metadataWrites.length, 0);
@@ -790,3 +819,137 @@ test('a failing candidate suite is not retried, never activates, and removes its
   }
 });
 
+
+// The deploy's health check must come from the service itself, not from the
+// exit code of the candidate's status CLI (a JSON 401 exits 0 there).
+async function statusResponder(statusCode, payload) {
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url, key: req.headers['x-api-key'] ?? null });
+    res.writeHead(statusCode, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return { port, requests, close: () => new Promise(resolve => server.close(resolve)) };
+}
+
+test('a JSON 401 status answer fails deploy health and rolls back', async () => {
+  const responder = await statusResponder(401, { error: 'unauthorized' });
+  try {
+    const fx = fixture();
+    fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
+    fx.dependencies.loadConfig = async () => ({
+      proxy: { port: responder.port, apiKey: 'deploy-key' },
+    });
+    delete fx.dependencies.checkHealth;
+    await assert.rejects(
+      createDeployManager(fx.dependencies).deployRef({ ref: 'master' }),
+      /did not become healthy|Rollback also failed/i,
+    );
+    assert.ok(responder.requests.length > 0);
+    assert.ok(responder.requests.every(request => request.url === '/teamclaude/status'));
+    assert.equal(responder.requests[0].key, 'deploy-key');
+    assert.ok(fx.calls.includes('activateCandidate'));
+    assert.ok(fx.calls.includes('restoreSelection'));
+  } finally {
+    await responder.close();
+  }
+});
+
+test('a 2xx status payload passes deploy health', async () => {
+  const responder = await statusResponder(200, {
+    accounts: [], server: { pid: 4321, port: 3456 },
+  });
+  try {
+    const fx = fixture();
+    fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
+    fx.dependencies.loadConfig = async () => ({
+      proxy: { port: responder.port, apiKey: 'deploy-key' },
+    });
+    delete fx.dependencies.checkHealth;
+    const result = await createDeployManager(fx.dependencies).deployRef({ ref: 'master' });
+    assert.equal(result.ok, true);
+    assert.equal(fx.calls.includes('restoreSelection'), false);
+    assert.equal(responder.requests.length, 1);
+    assert.equal(responder.requests[0].key, 'deploy-key');
+  } finally {
+    await responder.close();
+  }
+});
+
+test('a 200 answer without the status payload shape fails health', async () => {
+  const responder = await statusResponder(200, { ok: true });
+  try {
+    const fx = fixture();
+    fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
+    fx.dependencies.loadConfig = async () => ({
+      proxy: { port: responder.port, apiKey: 'deploy-key' },
+    });
+    delete fx.dependencies.checkHealth;
+    await assert.rejects(
+      createDeployManager(fx.dependencies).deployRef({ ref: 'master' }),
+      /did not become healthy|Rollback also failed/i,
+    );
+    assert.ok(fx.calls.includes('restoreSelection'));
+  } finally {
+    await responder.close();
+  }
+});
+
+// A timed-out systemctl restart is not yet a failed deploy: systemd may finish
+// the job after the CLI deadline. Follow it to its final state before rolling back.
+test('a timed-out restart that settles active is success and does not roll back', async () => {
+  const fx = fixture();
+  fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
+  let restarts = 0;
+  const showStates = [
+    { code: 0, stdout: 'ActiveState=activating\nSubState=start\nJob=7 /job/7\n', stderr: '' },
+    { code: 0, stdout: 'ActiveState=active\nSubState=running\nJob=\n', stderr: '' },
+  ];
+  const run = (command, argv) => {
+    if (command === 'systemctl' && argv[0] === 'restart') {
+      restarts += 1;
+      return restarts === 1
+        ? { code: 1, stdout: '', stderr: 'timed out', timedOut: true }
+        : { code: 0, stdout: '', stderr: '' };
+    }
+    if (command === 'systemctl' && argv[0] === 'show') return showStates.shift();
+    if (command === 'systemctl' && argv[0] === 'is-enabled') return { code: 0, stdout: 'enabled\n', stderr: '' };
+    if (command === 'systemctl' && argv[0] === 'is-active') return { code: 0, stdout: 'active\n', stderr: '' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  fx.dependencies.service = createDeployServiceAdapter({ layout: fx.layout, run, sleep: async () => {} });
+  const result = await createDeployManager(fx.dependencies).deployRef({ ref: 'master' });
+  assert.equal(result.ok, true);
+  assert.equal(fx.calls.includes('restoreSelection'), false);
+  assert.equal(restarts, 1);
+});
+
+test('a timed-out restart that settles failed rolls back', async () => {
+  const fx = fixture();
+  fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
+  let restarts = 0;
+  const run = (command, argv) => {
+    if (command === 'systemctl' && argv[0] === 'restart') {
+      restarts += 1;
+      return restarts === 1
+        ? { code: 1, stdout: '', stderr: 'timed out', timedOut: true }
+        : { code: 0, stdout: '', stderr: '' };
+    }
+    if (command === 'systemctl' && argv[0] === 'show') {
+      return { code: 0, stdout: 'ActiveState=failed\nSubState=failed\nJob=\n', stderr: '' };
+    }
+    if (command === 'systemctl' && argv[0] === 'is-enabled') return { code: 0, stdout: 'enabled\n', stderr: '' };
+    if (command === 'systemctl' && argv[0] === 'is-active') return { code: 0, stdout: 'active\n', stderr: '' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  fx.dependencies.service = createDeployServiceAdapter({ layout: fx.layout, run, sleep: async () => {} });
+  await assert.rejects(
+    createDeployManager(fx.dependencies).deployRef({ ref: 'master' }),
+    /final state failed\/failed/,
+  );
+  assert.ok(fx.calls.includes('activateCandidate'));
+  assert.ok(fx.calls.includes('restoreSelection'));
+  assert.equal(restarts, 2);
+});
