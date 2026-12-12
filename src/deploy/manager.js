@@ -14,6 +14,7 @@ import {
 } from './layout.js';
 import { createGitReleaseStore, validateRemoteUrl, validateRequestedRef } from './git-releases.js';
 import {
+  ServiceStateUnknownError,
   createDeployServiceAdapter,
   isDeploymentOwnedDefinition,
   renderLaunchAgent,
@@ -40,6 +41,7 @@ export const TEST_TIMEOUT_MS = 120_000;
 export const SUITE_TIMEOUT_MS = 30 * 60_000;
 export const HEALTH_ATTEMPTS = 20;
 export const HEALTH_INTERVAL_MS = 1_000;
+const HEALTH_DEADLINE_MS = 45_000;
 const HEALTH_PROBE_TIMEOUT_MS = 5_000;
 // The calibrated cap for the candidate suite. These are the values measured on
 // the production-shaped host; a deploy can override either one for its own run
@@ -488,28 +490,52 @@ export function createDeployManager(dependencies = {}) {
   }
 
   /**
+   * The baseline read is retried; if it stays unreadable the caller refuses
+   * before touching the release links.
+   */
+  async function baselineMainPid() {
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const state = await service.mainPid();
+      if (state?.ok === true) return state.pid;
+      if (attempt < 3) await sleep(1_000);
+    }
+    throw new Error(
+      'cannot read the running teamclaude service MainPID; refusing to restart and leaving the release links unchanged',
+    );
+  }
+
+  /**
    * @param {any} metadata
    * @param {number|null} [previousMainPid]
    */
   async function waitForHealth(metadata, previousMainPid = null) {
-    for (let attempt = 1; attempt <= HEALTH_ATTEMPTS; attempt += 1) {
+    const deadline = Date.now() + HEALTH_DEADLINE_MS;
+    let lastIdentityUnknown = false;
+    for (let attempt = 1; attempt <= HEALTH_ATTEMPTS && Date.now() < deadline; attempt += 1) {
       const serviceState = await service.status();
+      lastIdentityUnknown = false;
       if (serviceState.running) {
         const httpPid = await checkHealth(metadata);
         if (httpPid) {
-          if (layout.platform === 'linux') {
-            const mainPid = await service.mainPid();
-            const fresh = Number.isInteger(mainPid) && mainPid > 0
-              && mainPid !== previousMainPid
-              && mainPid === httpPid;
-            if (fresh) return serviceState;
-          } else {
+          if (layout.platform !== 'linux') {
             // launchd identity is parked with macOS; the HTTP answer is enough.
+            return serviceState;
+          }
+          const state = await service.mainPid();
+          if (state?.ok !== true || !Number.isInteger(state.pid) || state.pid <= 0) {
+            // The service answers but its process cannot be identified.
+            lastIdentityUnknown = true;
+          } else if (state.pid !== previousMainPid && state.pid === httpPid) {
             return serviceState;
           }
         }
       }
-      if (attempt < HEALTH_ATTEMPTS) await sleep(HEALTH_INTERVAL_MS);
+      if (attempt < HEALTH_ATTEMPTS && Date.now() < deadline) await sleep(HEALTH_INTERVAL_MS);
+    }
+    if (lastIdentityUnknown) {
+      throw new ServiceStateUnknownError(
+        `deployment is answering HTTP but its MainPID cannot be read after ${HEALTH_ATTEMPTS} attempts; state unknown`,
+      );
     }
     throw new Error(`deployment did not become healthy after ${HEALTH_ATTEMPTS} attempts`);
   }
@@ -545,7 +571,11 @@ export function createDeployManager(dependencies = {}) {
   async function restoreRuntime(selection, metadata, candidateError) {
     try {
       await store.restoreSelection(selection);
-      const previousMainPid = await service.mainPid();
+      // A restore is already the recovery path: an unreadable baseline cannot
+      // prove the old process changed, so health must at least match the
+      // readable MainPID to the HTTP pid (or report unknown state).
+      const baseline = await service.mainPid();
+      const previousMainPid = baseline?.ok === true ? baseline.pid : null;
       await service.restart();
       await waitForHealth(metadata, previousMainPid);
     } catch (rollbackError) {
@@ -618,6 +648,7 @@ export function createDeployManager(dependencies = {}) {
         entryPath: join(layout.current, 'src', 'index.js'),
       });
     } catch (/** @type {any} */ candidateError) {
+      if (isUnknownServiceState(candidateError)) throw unknownStateFailure(candidateError);
       if (!serviceTakeoverAttempted && !candidateActivated) throw candidateError;
       /** @type {any[]} */
       const rollbackErrors = [];
@@ -686,9 +717,9 @@ export function createDeployManager(dependencies = {}) {
     const candidate = await store.createCandidate(commit);
     await runCandidateTests(candidate, metadata.nodePath);
     const originalSelection = await store.readSelection();
+    const previousMainPid = await baselineMainPid();
     await store.activate(candidate.path);
     try {
-      const previousMainPid = await service.mainPid();
       await service.restart();
       await waitForHealth(metadata, previousMainPid);
     } catch (/** @type {any} */ candidateError) {
@@ -709,9 +740,9 @@ export function createDeployManager(dependencies = {}) {
   async function rollback() {
     const metadata = await requireMetadata();
     const originalSelection = await store.readSelection();
+    const previousMainPid = await baselineMainPid();
     const selection = await store.swapForRollback();
     try {
-      const previousMainPid = await service.mainPid();
       await service.restart();
       await waitForHealth(metadata, previousMainPid);
     } catch (/** @type {any} */ candidateError) {
@@ -724,7 +755,7 @@ export function createDeployManager(dependencies = {}) {
   async function restart() {
     const metadata = await requireMetadata();
     try {
-      const previousMainPid = await service.mainPid();
+      const previousMainPid = await baselineMainPid();
       await service.restart();
       await waitForHealth(metadata, previousMainPid);
     } catch (/** @type {any} */ error) {

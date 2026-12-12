@@ -71,7 +71,10 @@ Every candidate is fetched into the persistent repository and checked out as a
 detached worktree. TeamClaude runs its full Node test suite before changing
 `current`. After the atomic switch it restarts the service and verifies both the
 service manager and a live `/teamclaude/status` answer from the port and key in
-the unit's config: HTTP 2xx with the expected status payload. A failed test
+the unit's config: HTTP 2xx with the expected status payload. On Linux the
+payload's `server.pid` must also equal a fresh, nonzero systemd `MainPID` that
+differs from the one recorded before the restart; an unreadable identity is
+reported as an unknown state rather than a rollback. A failed test
 never activates the candidate. A failed restart or health check restores the
 exact previous `current`/`previous` pair, restarts it, and verifies the restored
 application.
@@ -314,22 +317,35 @@ teamclaude deploy logs --lines 100 --no-follow
 
 ### Recovering from an unknown systemd state
 
-A deploy that reports `state unknown` deliberately left `current` and
-`previous` unchanged: the original systemd job may still complete. Check the
-unit, then either let the restart finish:
+A deploy that reports `state unknown` did not roll the links back: the original
+systemd job may still complete. The links may already select the attempted
+release, depending on how far the deploy got, so check them first:
 
 ```bash
-systemctl status teamclaude
-systemctl restart teamclaude
+readlink /opt/teamclaude/current /opt/teamclaude/previous
 ```
 
-or, if the service does not come up, relink the known-good releases and restart
-(the manual restore from the rollout runbook):
+Before relinking or starting anything, confirm the unit has stopped:
+
+```bash
+systemctl stop teamclaude
+systemctl show -p ActiveState,Job teamclaude
+```
+
+Repeat the `show` until `ActiveState=inactive` and `Job=` is empty. Only then
+either restart the release currently linked:
+
+```bash
+systemctl start teamclaude
+```
+
+or relink the known-good releases and start them (the manual restore from the
+rollout runbook):
 
 ```bash
 ln -sfn "$CUR0"  /opt/teamclaude/current.restore  && mv -Tf /opt/teamclaude/current.restore  /opt/teamclaude/current
 ln -sfn "$PREV0" /opt/teamclaude/previous.restore && mv -Tf /opt/teamclaude/previous.restore /opt/teamclaude/previous
-systemctl restart teamclaude
+systemctl start teamclaude
 ```
 
 `$CUR0` and `$PREV0` are the release paths recorded before the deploy; verify

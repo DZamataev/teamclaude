@@ -97,7 +97,7 @@ function fixture(overrides = {}) {
       restart: async () => { calls.push('restartService'); mainPid += 1; },
       restore: async () => calls.push('restoreService'),
       status: async () => { calls.push('serviceHealth'); return { kind: 'systemd', running: true }; },
-      mainPid: async () => mainPid,
+      mainPid: async () => ({ ok: true, pid: mainPid }),
     },
     runCandidateTests: async () => calls.push('testCandidate'),
     checkHealth: async () => { calls.push('applicationHealth'); return mainPid; },
@@ -354,7 +354,7 @@ test('deployRef restores selection and old runtime after post-activation failure
   fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
   let restarts = 0;
   let pid = 4242;
-  fx.dependencies.service.mainPid = async () => pid;
+  fx.dependencies.service.mainPid = async () => ({ ok: true, pid });
   fx.dependencies.service.restart = async () => {
     fx.calls.push('restartService');
     restarts += 1;
@@ -545,9 +545,9 @@ async function candidateFixture({
         if (typeof state !== 'string') return state;
         const shown = {
           active: 'ActiveState=active\nSubState=running\nJob=\n',
-          activating: 'ActiveState=activating\nSubState=start\nJob=7 /job/7\n',
+          activating: 'ActiveState=activating\nSubState=start\nJob=42 /org/freedesktop/systemd1/job/42\n',
           'auto-restart': 'ActiveState=activating\nSubState=auto-restart\nJob=\n',
-          deactivating: 'ActiveState=deactivating\nSubState=stop-sigterm\nJob=7 /job/7\n',
+          deactivating: 'ActiveState=deactivating\nSubState=stop-sigterm\nJob=42 /org/freedesktop/systemd1/job/42\n',
           inactive: 'ActiveState=inactive\nSubState=dead\nJob=\n',
           failed: 'ActiveState=failed\nSubState=failed\nJob=\n',
         }[state];
@@ -1081,7 +1081,7 @@ test('an unknown systemd state fails without rolling back the links', async () =
 test('restart health rejects an unchanged MainPID', async () => {
   const fx = fixture();
   fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
-  fx.dependencies.service.mainPid = async () => 5000;
+  fx.dependencies.service.mainPid = async () => ({ ok: true, pid: 5000 });
   fx.dependencies.service.restart = async () => { fx.calls.push('restartService'); };
   fx.dependencies.checkHealth = async () => 5000;
   await assert.rejects(
@@ -1095,7 +1095,7 @@ test('restart health rejects an HTTP pid that does not match MainPID', async () 
   const fx = fixture();
   fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
   let pid = 5000;
-  fx.dependencies.service.mainPid = async () => pid;
+  fx.dependencies.service.mainPid = async () => ({ ok: true, pid });
   fx.dependencies.service.restart = async () => { fx.calls.push('restartService'); pid += 1; };
   fx.dependencies.checkHealth = async () => pid + 1;
   await assert.rejects(
@@ -1109,12 +1109,84 @@ test('restart health accepts a fresh MainPID matching the HTTP pid', async () =>
   const fx = fixture();
   fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
   let pid = 5000;
-  fx.dependencies.service.mainPid = async () => pid;
+  fx.dependencies.service.mainPid = async () => ({ ok: true, pid });
   fx.dependencies.service.restart = async () => { fx.calls.push('restartService'); pid += 1; };
   fx.dependencies.checkHealth = async () => pid;
   const result = await createDeployManager(fx.dependencies).deployRef({ ref: 'master' });
   assert.equal(result.ok, true);
   assert.equal(fx.calls.includes('restoreSelection'), false);
+});
+
+test('an unreadable baseline MainPID refuses before changing links', async () => {
+  const deploy = fixture();
+  deploy.dependencies.readDeployment = async () => deploymentMetadata(deploy.layout);
+  deploy.dependencies.service.mainPid = async () => ({ ok: false });
+  await assert.rejects(
+    createDeployManager(deploy.dependencies).deployRef({ ref: 'master' }),
+    /cannot read the running teamclaude service MainPID/,
+  );
+  assert.equal(deploy.calls.includes('activateCandidate'), false);
+
+  const rollback = fixture();
+  rollback.dependencies.readDeployment = async () => deploymentMetadata(rollback.layout);
+  rollback.dependencies.service.mainPid = async () => ({ ok: false });
+  await assert.rejects(
+    createDeployManager(rollback.dependencies).rollback(),
+    /cannot read the running teamclaude service MainPID/,
+  );
+  assert.equal(rollback.calls.includes('swapForRollback'), false);
+});
+
+test('HTTP healthy with an unreadable MainPID is unknown state and leaves links', async () => {
+  const fx = fixture();
+  fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
+  let reads = 0;
+  fx.dependencies.service.mainPid = async () => {
+    reads += 1;
+    return reads === 1 ? { ok: true, pid: 4242 } : { ok: false };
+  };
+  fx.dependencies.service.restart = async () => { fx.calls.push('restartService'); };
+  fx.dependencies.checkHealth = async () => 4243;
+  await assert.rejects(
+    createDeployManager(fx.dependencies).deployRef({ ref: 'master' }),
+    error => {
+      assert.match(error.message, /MainPID cannot be read/);
+      assert.match(error.message, /systemctl status teamclaude/);
+      return true;
+    },
+  );
+  assert.ok(fx.calls.includes('activateCandidate'));
+  assert.equal(fx.calls.includes('restoreSelection'), false);
+});
+
+test('a redirecting status answer is refused', async () => {
+  const requested = [];
+  const server = createServer((req, res) => {
+    requested.push(req.url);
+    if (req.url === '/teamclaude/status') {
+      res.writeHead(302, { location: '/ok' });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ accounts: [], server: { pid: 4243 } }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const config = await deployConfigFile({ port, apiKey: 'deploy-key' });
+  try {
+    const fx = fixture();
+    fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout, { configPath: config.path });
+    delete fx.dependencies.checkHealth;
+    await assert.rejects(
+      createDeployManager(fx.dependencies).deployRef({ ref: 'master' }),
+      /did not become healthy|Rollback also failed/i,
+    );
+    assert.equal(requested.includes('/ok'), false, 'the redirect target was never fetched');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await config.cleanup();
+  }
 });
 
 test('a timed-out restart that settles active is success and does not roll back', async () => {
@@ -1123,7 +1195,7 @@ test('a timed-out restart that settles active is success and does not roll back'
   let restarts = 0;
   let mainPid = 4242;
   const showStates = [
-    { code: 0, stdout: 'ActiveState=activating\nSubState=start\nJob=7 /job/7\n', stderr: '' },
+    { code: 0, stdout: 'ActiveState=activating\nSubState=start\nJob=42 /org/freedesktop/systemd1/job/42\n', stderr: '' },
     { code: 0, stdout: 'ActiveState=active\nSubState=running\nJob=\n', stderr: '' },
   ];
   const run = (command, argv) => {
@@ -1162,7 +1234,8 @@ test('a timed-out restart that settles failed rolls back', async () => {
   const run = (command, argv) => {
     if (command === 'systemctl' && argv[0] === 'restart') {
       restarts += 1;
-      mainPid += 1;
+      // The failed unit has no process; the rollback restart gets a new one.
+      mainPid = restarts === 1 ? 0 : 4243;
       return restarts === 1
         ? { code: 1, stdout: '', stderr: 'timed out', timedOut: true }
         : { code: 0, stdout: '', stderr: '' };

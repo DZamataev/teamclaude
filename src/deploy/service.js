@@ -390,12 +390,18 @@ export function createDeployServiceAdapter({
     checked('launchctl', ['kickstart', '-k', serviceTarget]);
   }
 
+  /**
+   * `{ ok: false }` is unreadable; otherwise `pid` is the unit's MainPID, with
+   * zero meaning no process. Callers must not read zero as a fresh process.
+   * @returns {Promise<{ ok: false } | { ok: true, pid: number }>}
+   */
   async function mainPid() {
-    if (layout.kind !== 'systemd') return null;
-    const result = run('systemctl', ['show', '-p', 'MainPID', '--value', UNIT_NAME], { timeoutMs: 10_000 });
-    if (result.code !== 0) return null;
+    if (layout.kind !== 'systemd') return { ok: true, pid: 0 };
+    const result = run('systemctl', ['show', '-p', 'MainPID', '--value', UNIT_NAME], { timeoutMs: 3_000 });
+    if (result.code !== 0) return { ok: false };
     const pid = Number(result.stdout.trim());
-    return Number.isInteger(pid) && pid > 0 ? pid : null;
+    if (!Number.isInteger(pid) || pid < 0) return { ok: false };
+    return { ok: true, pid };
   }
 
   async function removeOwnedDefinition() {

@@ -119,6 +119,25 @@ test('systemd stop and restart allow for TimeoutStopSec before the CLI gives up'
   assert.equal(rec.calls[1].options.timeoutMs, 120_000);
 });
 
+test('MainPID reads tell no process, unreadable and a live pid apart', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'tc-deploy-service-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const calls = [];
+  let result = { code: 0, stdout: '0\n', stderr: '' };
+  const run = (command, argv, options = {}) => {
+    calls.push({ command, argv, options });
+    return result;
+  };
+  const adapter = createDeployServiceAdapter({ layout: layout(home, 'linux'), run });
+  assert.deepEqual(await adapter.mainPid(), { ok: true, pid: 0 });
+  result = { code: 1, stdout: '', stderr: 'D-Bus timeout' };
+  assert.deepEqual(await adapter.mainPid(), { ok: false });
+  result = { code: 0, stdout: '4321\n', stderr: '' };
+  assert.deepEqual(await adapter.mainPid(), { ok: true, pid: 4321 });
+  assert.deepEqual(calls[0].argv, ['show', '-p', 'MainPID', '--value', 'teamclaude.service']);
+  assert.equal(calls[0].options.timeoutMs, 3_000);
+});
+
 test('a timed-out restart is followed until the unit is active', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'tc-deploy-service-'));
   t.after(() => rm(home, { recursive: true, force: true }));
