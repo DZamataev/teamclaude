@@ -20,7 +20,7 @@ import tls from 'node:tls';
 import http2 from 'node:http2';
 import { getConfigPath } from './config.js';
 import { generateCertChain } from './x509.js';
-import { createProxyRequestListener, resolveClientAuth, loopbackExempt, relayUpgrade, resolvePinList, describeConnectError, KEEP_ALIVE_TIMEOUT_MS, shouldStripOverageHeaders } from './server.js';
+import { createProxyRequestListener, consumeProxyKeyBearer, resolveClientAuth, loopbackExempt, relayUpgrade, resolvePinList, describeConnectError, KEEP_ALIVE_TIMEOUT_MS, shouldStripOverageHeaders } from './server.js';
 import { interceptHostsFor, isNeverIntercepted, providerForPath, providerForHost, providerOf, isSubscriptionAccount, DEFAULT_PROVIDER } from './provider.js';
 import { forwardRefusal, guardedLookup, FORBIDDEN_FORWARD } from './forward-target.js';
 import { safeLine } from './safe-text.js';
@@ -332,7 +332,15 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
     // Node 24.6 adds this buffer when an HTTP/1 response finishes, but its
     // HTTP/2 server leaves it undefined; timeout + undefined would be NaN.
     /** @type {any} */ (srv).keepAliveTimeoutBuffer ??= 1_000;
-    srv.on('request', createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage, drain, usageStore, limiter }));
+    const forward = createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage, drain, usageStore, limiter });
+    // The CONNECT already authenticated this tunnel. A proxy key a client also
+    // sends inside it as a bearer is still ours, so it is dropped here rather
+    // than relayed upstream on a client-credential path, as the base listener
+    // does (consumeProxyKeyBearer).
+    srv.on('request', (req, res) => {
+      consumeProxyKeyBearer(req.headers, /** @type {any} */ (config).proxy);
+      return forward(req, res);
+    });
     // Remote Control's real-time channel is a WebSocket (Upgrade handshake),
     // which never fires 'request' — only 'upgrade', with a raw socket instead
     // of a response object (h1-only; falls back to blind h2 passthrough is not
@@ -364,6 +372,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
         }
         // The CONNECT's client identity is bound to this listener (see getServer),
         // so the channel is attributed the way the requests in the tunnel are.
+        consumeProxyKeyBearer(req.headers, /** @type {any} */ (config).proxy);
         relayUpgrade(req, socket, head, target, sx, { client, clientUsage, log, stripOverage: shouldStripOverageHeaders(config), strip: usageDimensionHeaderNames(/** @type {any} */ (config).proxy) });
       } catch (err) {
         log(`[TeamClaude] MITM: WebSocket upgrade handler failed for ${safeLine(req?.url)}: ${err?.message || err}`);

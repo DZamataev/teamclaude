@@ -784,23 +784,38 @@ export function resolveClientAuth(proxyConfig, presented) {
   return { ok: false, client: null };
 }
 
+/**
+ * Delete an `Authorization: Bearer` that is one of this proxy's own keys and
+ * return what that bearer authenticates as. Consumed on the strength of the
+ * VALUE, not of who authenticated: a client that presents the proxy key BOTH
+ * ways round authenticates on `x-api-key`, and leaving `Authorization` in place
+ * would hand this proxy's own credential to upstream on every route that
+ * forwards the client's headers untouched (the WebSocket relay, the
+ * client-credential relay). Only the pooled paths would mask it, by
+ * overwriting the header with the account's own token. With no key configured
+ * every value "resolves" (see relayHttpForward), so nothing is ours and the
+ * client's own bearer stays.
+ * @param {Record<string, any>} headers
+ * @param {Record<string, any>|undefined} proxyConfig
+ */
+export function consumeProxyKeyBearer(headers, proxyConfig) {
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(headers?.authorization || '');
+  const bearerAuth = resolveClientAuth(proxyConfig, bearerMatch?.[1]);
+  if (bearerMatch && bearerAuth.ok && !resolveClientAuth(proxyConfig, undefined).ok) delete headers.authorization;
+  return bearerAuth;
+}
+
 // A base-URL client may present the proxy credential either way round: the
 // Anthropic SDKs send `x-api-key`, while OpenAI-shaped clients and anything
 // driving this proxy as a generic endpoint send `Authorization: Bearer`. A
-// matching bearer is consumed here — deleted from the headers — because it is
-// OUR credential, not the upstream's, and applyAuthHeaders is about to put the
-// pooled account's own token in that slot.
+// matching bearer is consumed (consumeProxyKeyBearer) because it is OUR
+// credential, not the upstream's.
+/**
+ * @param {import('node:http').IncomingMessage} req
+ * @param {Record<string, any>|undefined} proxyConfig
+ */
 function authorizeBaseUrlClient(req, proxyConfig) {
-  const bearerMatch = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
-  const bearerAuth = resolveClientAuth(proxyConfig, bearerMatch?.[1]);
-  // Consumed on the strength of the VALUE, not of who authenticated. A client
-  // that presents the proxy key BOTH ways round authenticates on `x-api-key`,
-  // and returning there early would leave `Authorization` in place — handing
-  // this proxy's own credential to upstream on every route that forwards the
-  // client's headers untouched (the WebSocket relay, the client-credential
-  // relay). Only the pooled paths would have masked it, by overwriting the
-  // header later with the account's own token.
-  if (bearerAuth.ok) delete req.headers.authorization;
+  const bearerAuth = consumeProxyKeyBearer(req.headers, proxyConfig);
   const headerAuth = resolveClientAuth(proxyConfig, req.headers['x-api-key']);
   if (headerAuth.ok) return headerAuth;
   return bearerAuth;
@@ -927,7 +942,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
     }
   }
 
-  const sendOauthUsage = (res) => {
+  const sendOauthUsage = (/** @type {import('node:http').ServerResponse} */ res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(oauthUsage(accountManager.getQuotaSummary()), null, 2));
   };
@@ -2687,7 +2702,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // reply itself.
       if (req.method === 'GET' && classificationPath(req.url) === '/api/oauth/usage') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(oauthUsage(accountManager.getQuotaSummary()), null, 2));
+        res.end(JSON.stringify(oauthUsage(/** @type {any} */ (accountManager).getQuotaSummary()), null, 2));
         return;
       }
 

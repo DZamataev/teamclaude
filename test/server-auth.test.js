@@ -20,7 +20,7 @@ function oauth() {
   };
 }
 
-async function withRemoteProxy(run) {
+async function withRemoteProxy(run, proxyConfig = { apiKey: 'sk-ant-oat-proxy-key' }) {
   let upstreamAuthorization;
   let upstreamRequests = 0;
   const upstream = http.createServer((req, res) => {
@@ -32,7 +32,7 @@ async function withRemoteProxy(run) {
   const upstreamPort = await listen(upstream);
 
   const proxy = createProxyServer(new AccountManager([oauth()], 0.98), {
-    proxy: { apiKey: 'sk-ant-oat-proxy-key' },
+    proxy: proxyConfig,
     upstream: `http://127.0.0.1:${upstreamPort}`,
   });
   proxy.on('connection', socket => {
@@ -54,6 +54,7 @@ async function withRemoteProxy(run) {
       // actually consumed.
       relayRequest: headers => fetch(`http://127.0.0.1:${proxyPort}/v1/code/whoami`, { headers }),
       upstream: () => ({ authorization: upstreamAuthorization, requests: upstreamRequests }),
+      port: proxyPort,
     });
   } finally {
     proxy.close();
@@ -194,4 +195,37 @@ test('a client-owned bearer still reaches upstream when x-api-key authenticated'
     assert.equal(response.status, 200);
     assert.equal(upstream().authorization, 'Bearer client-own-token');
   });
+});
+
+// With no proxy key configured every presented value "resolves", so none of
+// them is ours: consuming on that answer stripped the client's own credential
+// from every relay route of an open proxy.
+test('with no proxy key configured a client bearer reaches upstream on a relay route', async () => {
+  await withRemoteProxy(async ({ relayRequest, upstream }) => {
+    const response = await relayRequest({ authorization: 'Bearer client-own-token' });
+    await response.text();
+
+    assert.equal(response.status, 200);
+    assert.equal(upstream().authorization, 'Bearer client-own-token');
+  }, {});
+});
+
+// A client key authenticates as a bearer like the shared key does, scope and
+// all: an inference-scoped one is still refused the control plane.
+test('an inference-scoped client key presented as a bearer is refused the control plane', async () => {
+  const proxyConfig = { apiKey: 'sk-ant-oat-proxy-key', clientKeys: [{ name: 'agent', key: 'tc-agent', scope: 'inference' }] };
+  await withRemoteProxy(async ({ request, relayRequest, upstream, port }) => {
+    const relayed = await relayRequest({ authorization: 'Bearer tc-agent' });
+    await relayed.text();
+    assert.equal(relayed.status, 200);
+    assert.equal(upstream().authorization, undefined, 'the client key must not reach upstream');
+
+    const control = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, { headers: { authorization: 'Bearer tc-agent' } });
+    await control.text();
+    assert.equal(control.status, 403);
+
+    const inference = await request({ authorization: 'Bearer tc-agent' });
+    await inference.text();
+    assert.equal(inference.status, 200);
+  }, proxyConfig);
 });
