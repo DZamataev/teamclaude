@@ -450,14 +450,15 @@ export function createTokenPersistence({ accountManager, config, reload, log = (
      * Tokens installed outside a grant (updateAccountTokens: a reload, the
      * credential store): the baseline is taken from the row before the row is
      * moved on to them, then they are saved.
+     * Resolves with the save's final outcome (null when no account is at idx).
      * @param {number} idx @param {Record<string, any>} tokens
      */
     installed(idx, tokens) {
       const account = accountManager.accounts[idx];
-      if (!account) return;
+      if (!account) return Promise.resolve(null);
       const baseline = baselineOf(account);
       syncRefreshedTokens(config.accounts, accountManager.accounts, idx, tokens);
-      writer.write(account, (/** @type {PendingRotation|undefined} */ p) => pendingRotation(p, baseline, tokens));
+      return writer.write(account, (/** @type {PendingRotation|undefined} */ p) => pendingRotation(p, baseline, tokens));
     },
     /**
      * A grant whose save found another credential on disk: the account takes
