@@ -6,7 +6,7 @@ import { createWriteStream, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import net from 'node:net';
 import { join } from 'node:path';
-import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, createRetryingWriter, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
+import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, createRetryingWriter, SKIP_WRITE, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting } from './account-manager.js';
@@ -36,7 +36,7 @@ import { loginCodex, startCodexLogin } from './codex-auth.js';
 import { isRemoteSession, openBrowser, PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
 import { providerOf, canServeProvider } from './provider.js';
 import { syncAccountsFromDisk } from './sync-accounts.js';
-import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
+import { mergeAccountsForSave, syncRefreshedTokens, applyRefreshedTokens, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
 import { ensureAccountIds } from './account-id.js';
 import * as alias from './alias.js';
 import { ensureCerts, mitmHosts, caCertPath } from './mitm.js';
@@ -230,17 +230,6 @@ const CLIENT_USAGE = [
 
 const args = process.argv.slice(2);
 const command = args[0];
-
-// A config write the lock refused is an answer, not a crash: one line, exit 1,
-// the config untouched. Anything else still prints its stack and exits 1, as
-// Node's default does. The server (no command, or `server`) installs its crash
-// log instead.
-if (command && !command.startsWith('-') && command !== 'server') {
-  process.on('uncaughtException', (/** @type {any} */ err) => {
-    console.error(err?.configLock ? `Error: ${err.message}` : (err?.stack || String(err)));
-    process.exit(1);
-  });
-}
 
 switch (command) {
   case 'server':
@@ -610,10 +599,13 @@ async function serverCommand() {
 
   // Persist refreshed tokens back to config (re-read from disk to avoid clobbering
   // accounts added externally, e.g. by `teamclaude import` while server is running).
-  // Upstream has already invalidated the old refresh token, so a write the config
-  // lock refuses (or a file that cannot be written) is retried until it lands,
-  // with the latest tokens per account, instead of being dropped.
-  const tokenWriter = createRetryingWriter((/** @type {any} */ account, /** @type {any} */ newTokens) => atomicConfigUpdate(diskConfig => {
+  // Upstream has already invalidated the old refresh token, so a write that fails
+  // (an I/O error) is retried, with the latest tokens per account, instead of
+  // being dropped. Each pending write carries the refresh tokens the disk row may
+  // hold for it to apply: the one it rotated from, and every one it produced. A
+  // row holding anything else was signed in again meanwhile and is left alone.
+  /** @typedef {{ tokens: Record<string, any>, accept: Set<unknown>|null }} PendingTokens */
+  const tokenWriter = createRetryingWriter((/** @type {any} */ account, /** @type {PendingTokens} */ pending) => atomicConfigUpdate(diskConfig => {
     // Pick up any new accounts from disk so the running fleet serves them
     // (only add, don't refresh credentials — we're about to write the authoritative tokens)
     const removed = removedAccountIds(config);
@@ -633,29 +625,43 @@ async function serverCommand() {
     // By entry id only — the index may have shifted, and identity is not
     // one-to-one (see findConfigAccount). No row: nothing is written.
     const cfgIdx = findConfigAccount(diskConfig, account);
-    if (cfgIdx >= 0) {
-      diskConfig.accounts[cfgIdx].accessToken = newTokens.accessToken;
-      diskConfig.accounts[cfgIdx].refreshToken = newTokens.refreshToken;
-      diskConfig.accounts[cfgIdx].expiresAt = newTokens.expiresAt;
-      // With the token it describes: the date the manager settled on for this
-      // refresh token, or no key when it knows none.
-      setRefreshTokenExpiry(diskConfig.accounts[cfgIdx], newTokens.refreshTokenExpiresAt);
-    } else {
+    if (cfgIdx < 0) {
       // Said out loud: the account keeps serving on the new token, so nothing
       // else shows that the file still holds the old one until a restart
       // fails on it.
       console.error(`[TeamClaude] Refreshed token for "${safeLine(account.name, 64)}" not saved: no row in ${getConfigPath()} carries its entry id`);
+      return SKIP_WRITE;
     }
-  }), { describe: (/** @type {any} */ account) => `the refreshed token of "${safeLine(account.name, 64)}"` });
+    if (!applyRefreshedTokens(diskConfig.accounts[cfgIdx], pending)) {
+      console.error(`[TeamClaude] Refreshed token for "${safeLine(account.name, 64)}" not saved: its row in ${getConfigPath()} now holds a different credential (signed in again?), which is kept`);
+      return SKIP_WRITE;
+    }
+  }), {
+    describe: (/** @type {any} */ account) => `refreshed token of "${safeLine(account.name, 64)}"`,
+    // An account removed from the fleet has no row left to write to.
+    keep: (/** @type {any} */ account) => accountManager.accounts.includes(account),
+  });
   accountManager.onTokenRefresh((idx, newTokens) => {
     const account = accountManager.accounts[idx];
     if (!account) return;
+    // What the file held for this account before this rotation, as this process
+    // last read or wrote it: the baseline the write below may replace.
+    const rowIdx = configIndexFor(config.accounts, accountManager.accounts, idx);
+    const from = rowIdx >= 0 ? config.accounts[rowIdx].refreshToken : undefined;
     // Keep config.accounts in sync so the TUI save does not clobber fresh tokens.
     // A -1 means no config entry pairs with this account and the in-memory copy
     // keeps what it had; the disk write below is unaffected either way, since it
     // resolves its own row through findConfigAccount rather than this pairing.
     syncRefreshedTokens(config.accounts, accountManager.accounts, idx, newTokens);
-    tokenWriter.write(account, newTokens);
+    tokenWriter.write(account, (/** @type {PendingTokens|undefined} */ pending) => ({
+      tokens: newTokens,
+      // A rotation coalesced onto a pending one keeps that one's baseline. With
+      // no in-memory row there is no baseline to check, and the row is written
+      // as before.
+      accept: pending
+        ? (pending.accept && new Set([...pending.accept, newTokens.refreshToken]))
+        : (from === undefined ? null : new Set([from, newTokens.refreshToken])),
+    }));
     // And to the credential store, when signed in. Not awaited: the disk
     // write above is the one that must land; the store follows.
     credentialSync.onLocalTokens(idx, newTokens).catch(() => {});
@@ -1328,6 +1334,14 @@ async function serverCommand() {
   // instead of re-running teardown, which would re-arm server.close() and leak a
   // 'close' listener on the server each time (MaxListenersExceededWarning).
   let shuttingDown = false;
+  // A refreshed token still waiting out a retry gets one immediate attempt
+  // before exit, capped so a stuck write cannot hold the shutdown; whatever is
+  // left is named, since that account's next start reads a dead refresh token.
+  async function flushTokenWrites() {
+    for (const account of await tokenWriter.flush(5_000)) {
+      console.error(`[TeamClaude] The refreshed token of "${safeLine(/** @type {any} */ (account).name, 64)}" could not be saved before exit; the account may need: teamclaude login`);
+    }
+  }
   async function shutdown() {
     if (shuttingDown) process.exit(0); // second ctrl-c: stop waiting, just go
     shuttingDown = true;
@@ -1342,6 +1356,7 @@ async function serverCommand() {
     if (quotaSaveInterval) clearInterval(quotaSaveInterval);
     if (quotaSeriesInterval) clearInterval(quotaSeriesInterval);
     await persistQuotaState();
+    await flushTokenWrites();
     // Opt-in (proxy.drainTimeoutSeconds): stop taking requests, let the ones in flight
     // finish, and exit when they have or when the window runs out. A second signal
     // still goes straight to exit (the check at the top of shutdown). Without the key
@@ -1358,6 +1373,7 @@ async function serverCommand() {
       // The requests that finished while draining moved quota and usage
       // counters after the save above, and the periodic save is already off.
       await persistQuotaState();
+      await flushTokenWrites();
       // The local oxinfer instance goes with the server that started it, once
       // the requests it was serving have finished.
       await localAI.stop().catch(() => {});

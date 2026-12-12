@@ -2,11 +2,9 @@ import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, readdir, writeFile, utimes } from 'node:fs/promises';
-import { chmodSync, existsSync, mkdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { once } from 'node:events';
+import { chmodSync, mkdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 // The staleness window from src/config.js's documented lock protocol. Restated
 // here rather than imported: this file is the protocol's test, so it should
@@ -18,10 +16,11 @@ const LOCK_STALE_MS = 10_000;
 // the later write, and the edit that is lost is as likely as not a freshly
 // rotated refresh token — which costs a re-login. Writers therefore hold an
 // advisory lock file, `<config>.lock`, across the read-modify-write. These pin
-// the protocol other clients interoperate with: exclusive create, a JSON body
-// of {pid, at, token}, a live holder never broken, a dead one broken at once,
-// age only for a pid that cannot be judged, removal only of the file judged,
-// and a bounded wait that fails the write rather than writing without the lock.
+// the protocol other clients interoperate with: an exclusive, whole publish of
+// a JSON body of {pid, at, token}, a live holder never broken, a dead one broken
+// at once, age only for a pid that cannot be judged, removal only of the file
+// judged, and a bounded wait after which the writer writes without the lock,
+// with one warning naming the recorded owner.
 
 // `lockWaitMs` is the wait budget for the run, when a test's assertions depend
 // on it: a test that must observe a release before the budget runs out gets a
@@ -47,14 +46,14 @@ async function withConfigDir(fn, { lockWaitMs = null } = {}) {
   }
 }
 
-// Anything the lock code says about the lock file (a replaced lock, say): a
-// write that went through cleanly says nothing.
+// The give-up warning is the one observable difference between a write that
+// waited for the holder and one that wrote around it.
 function captureBypassWarnings() {
   const warnings = [];
   const origError = console.error;
   console.error = (...args) => {
     const line = args.join(' ');
-    if (/\.lock\b/.test(line)) warnings.push(line);
+    if (/is still held by another process|Cannot create .*\.lock|was replaced while/.test(line)) warnings.push(line);
     else origError(...args);
   };
   return { warnings, restore: () => { console.error = origError; } };
@@ -82,19 +81,16 @@ test('two concurrent atomicConfigUpdate calls both land', async () => {
   });
 });
 
-test('a live holder is never broken by its age: the write fails at the budget and leaves everything as it was', async () => {
+test('a live holder is never broken by its age: past the budget the writer writes around it, once, and leaves it', async () => {
   await withConfigDir(async ({ cfg, path, lockPath }) => {
     // Old by a minute, and the pid is alive (ours): a slow holder, not a dead one.
     const body = JSON.stringify({ pid: process.pid, at: Date.now() - 60_000 });
     await writeFile(lockPath, body);
-    const before = await readFile(path, 'utf-8');
-    let ran = false;
-    await assert.rejects(
-      cfg.atomicConfigUpdate(() => { ran = true; }),
-      (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY && /held by process \d+ .*the config was not written/.test(err.message),
-    );
-    assert.equal(ran, false, 'the mutator never ran without the lock');
-    assert.equal(await readFile(path, 'utf-8'), before, 'the config is untouched');
+    const { warnings, restore } = captureBypassWarnings();
+    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); }
+    assert.deepEqual(await readJson(path), { fresh: true }, 'the write still landed');
+    assert.equal(warnings.length, 1, 'given up on, not broken: ' + warnings.join('\n'));
+    assert.match(warnings[0], new RegExp(`still held by another process after \\d+ms; writing the config without it \\(pid ${process.pid}, recorded in it; check what that process is before deleting the file by hand\\)`));
     assert.equal(await readFile(lockPath, 'utf-8'), body, 'the live holder\'s lock is left alone');
   }, { lockWaitMs: 200 });
 });
@@ -171,21 +167,84 @@ test('a lock whose pid cannot be judged is broken by its age, and only then', as
   await withConfigDir(async ({ dir, cfg, path, lockPath }) => {
     // No pid at all: only `at` can say whether the holder is gone.
     await writeFile(lockPath, JSON.stringify({ at: Date.now() - LOCK_STALE_MS - 1_000 }));
-    await cfg.saveConfig({ fresh: true });
+    const { warnings, restore } = captureBypassWarnings();
+    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); }
+    assert.deepEqual(warnings, [], 'broken, not written around');
     assert.deepEqual(await readJson(path), { fresh: true });
     assert.deepEqual(await readdir(dir), ['teamclaude.json'], 'the old unjudgeable lock is gone');
 
     const young = JSON.stringify({ at: Date.now() });
     await writeFile(lockPath, young);
-    await assert.rejects(cfg.saveConfig({ again: true }), (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY);
-    assert.equal(await readFile(lockPath, 'utf-8'), young, 'a young one is waited on, not broken');
-    assert.deepEqual(await readJson(path), { fresh: true });
+    const second = captureBypassWarnings();
+    try { await cfg.saveConfig({ again: true }); } finally { second.restore(); }
+    assert.equal(second.warnings.length, 1, 'a young one is waited on and written around: ' + second.warnings.join('\n'));
+    assert.match(second.warnings[0], /no owner pid recorded in it/);
+    assert.equal(await readFile(lockPath, 'utf-8'), young, 'and not broken');
   }, { lockWaitMs: 200 });
 });
 
-// A writer releases only its own lock. If the file at the lock path is not the
-// one it created by then, a later holder's lock is standing there, and removing
-// it would let a third writer in beside that holder.
+// A lock published by this module never exists without its whole record: it is
+// written to a temp file and linked into place. The check runs at the link
+// itself, the only moment the lock's name can appear.
+test('a lock file appears only with its complete owner record', async () => {
+  await withConfigDir(async ({ dir, cfg, path, lockPath }) => {
+    const fs = (await import('node:fs')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
+    const realLink = fs.linkSync;
+    /** @type {string[]} */
+    const seenAtLink = [];
+    mock.method(fs, 'linkSync', (/** @type {string} */ src, /** @type {string} */ dst) => {
+      assert.equal(fs.existsSync(dst), false, 'the name does not exist before the link');
+      seenAtLink.push(fs.readFileSync(src, 'utf8'));
+      return realLink(src, dst);
+    });
+    syncBuiltinESMExports();
+    /** @type {string|undefined} */
+    let lockDuringUpdate;
+    try {
+      await cfg.atomicConfigUpdate(async () => { lockDuringUpdate = await readFile(lockPath, 'utf-8'); });
+    } finally {
+      mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(seenAtLink.length, 1);
+    const record = JSON.parse(seenAtLink[0]);
+    assert.equal(record.pid, process.pid);
+    assert.equal(typeof record.at, 'number');
+    assert.match(record.token, /^[0-9a-f]{16}$/);
+    assert.equal(lockDuringUpdate, seenAtLink[0], 'the published lock is exactly that record');
+    assert.ok((await readJson(path)) && (await readdir(dir)).every(name => name === 'teamclaude.json'), 'no lock or temp file remains');
+  });
+});
+
+test('publishing a lock that is held fails with EEXIST and leaves the holder and no temp file', async () => {
+  await withConfigDir(async ({ dir, cfg, lockPath }) => {
+    const body = JSON.stringify({ pid: process.pid, at: Date.now() });
+    writeFileSync(lockPath, body);
+    assert.throws(() => cfg.publishLockFile(lockPath, '{"pid":1}'), (/** @type {any} */ err) => err.code === 'EEXIST');
+    assert.equal(await readFile(lockPath, 'utf-8'), body);
+    assert.deepEqual((await readdir(dir)).sort(), ['teamclaude.json', 'teamclaude.json.lock']);
+  });
+});
+
+test('on a filesystem without hard links the lock falls back to an exclusive create', async () => {
+  await withConfigDir(async ({ dir, cfg, lockPath }) => {
+    const fs = (await import('node:fs')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
+    mock.method(fs, 'linkSync', () => { throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' }); });
+    syncBuiltinESMExports();
+    try {
+      cfg.publishLockFile(lockPath, '{"pid":1,"at":2,"token":"t"}');
+      assert.equal(await readFile(lockPath, 'utf-8'), '{"pid":1,"at":2,"token":"t"}');
+      assert.throws(() => cfg.publishLockFile(lockPath, 'x'), (/** @type {any} */ err) => err.code === 'EEXIST');
+    } finally {
+      mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual((await readdir(dir)).sort(), ['teamclaude.json', 'teamclaude.json.lock'], 'no temp file remains');
+  });
+});
+
 test('release leaves a successor\'s lock in place', async () => {
   await withConfigDir(async ({ cfg, lockPath }) => {
     const successor = JSON.stringify({ pid: process.pid, at: Date.now(), token: 'successor' });
@@ -205,61 +264,27 @@ test('release leaves a successor\'s lock in place', async () => {
   });
 });
 
-test('a lock that stays held past the wait budget fails the write; nothing is written beside it', async () => {
+test('a lock that stays held past the wait budget is written around with one warning, and left in place', async () => {
   // A short budget: what is asserted is that the writer waited at least that
-  // long and then refused. How much later it actually returned is the
-  // scheduler's, not the code's, so no upper bound.
+  // long and then gave up with one warning. How much later it actually ran is
+  // the scheduler's, not the code's, so no upper bound.
   await withConfigDir(async ({ cfg, path, lockPath }) => {
     const body = JSON.stringify({ pid: process.pid, at: Date.now() });
     await writeFile(lockPath, body);
-    const started = Date.now();
-    await assert.rejects(cfg.saveConfig({ fresh: true }), (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY && err.configLock === true);
-    const waited = Date.now() - started;
-    assert.ok(waited >= 200, `gave up no sooner than the budget (waited ${waited}ms)`);
-    assert.deepEqual(await readJson(path), { proxy: { port: 1, apiKey: 'tc-test' }, upstreamProxy: false, accounts: [] }, 'nothing was written');
+    const { warnings, restore } = captureBypassWarnings();
+    try {
+      const started = Date.now();
+      await cfg.saveConfig({ fresh: true });
+      const waited = Date.now() - started;
+      assert.ok(waited >= 200, `gave up no sooner than the budget (waited ${waited}ms)`);
+    } finally {
+      restore();
+    }
+    assert.deepEqual(await readJson(path), { fresh: true }, 'the write still landed');
+    assert.equal(warnings.length, 1, warnings.join('\n'));
+    assert.match(warnings[0], /teamclaude\.json\.lock is still held by another process after \d+ms; writing the config without it/);
     assert.equal(await readFile(lockPath, 'utf-8'), body, 'the other holder\'s lock was not touched');
   }, { lockWaitMs: 200 });
-});
-
-test('a lock that cannot be created for any reason but contention fails the write', { skip: process.getuid?.() === 0 }, async () => {
-  await withConfigDir(async ({ dir, cfg, path }) => {
-    const before = await readFile(path, 'utf-8');
-    chmodSync(dir, 0o500);
-    try {
-      let ran = false;
-      await assert.rejects(
-        cfg.atomicConfigUpdate(() => { ran = true; }),
-        (/** @type {any} */ err) => err.code === 'EACCES' && err.configLock === true && /the config was not written/.test(err.message),
-      );
-      assert.equal(ran, false, 'the mutator never ran without the lock');
-    } finally {
-      chmodSync(dir, 0o700);
-    }
-    assert.equal(await readFile(path, 'utf-8'), before);
-  });
-});
-
-// The CLI's side of a busy lock: one line naming the lock, exit 1, config untouched.
-test('a CLI write behind a lock held past the budget exits 1 with the lock named, and writes nothing', async () => {
-  await withConfigDir(async ({ path, lockPath }) => {
-    const body = JSON.stringify({ pid: process.pid, at: Date.now() });
-    await writeFile(lockPath, body);
-    const before = await readFile(path, 'utf-8');
-    const child = spawn(process.execPath, [fileURLToPath(new URL('../src/index.js', import.meta.url)), 'client', 'add', 'laptop'], {
-      env: { ...process.env, TEAMCLAUDE_CONFIG: path, TEAMCLAUDE_CONFIG_LOCK_WAIT_MS: '200' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stderr = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.stdout.resume();
-    const [code] = await once(child, 'exit');
-    assert.equal(code, 1, stderr);
-    assert.match(stderr, /^Error: .*teamclaude\.json\.lock has been held by process \d+ .*the config was not written/m);
-    assert.doesNotMatch(stderr, /^\s+at /m, 'a refusal, not a stack trace');
-    assert.equal(await readFile(path, 'utf-8'), before);
-    assert.equal(await readFile(lockPath, 'utf-8'), body);
-  });
 });
 
 test('loadConfigEnsuringIds takes no lock on a file that carries every id', async () => {
@@ -300,22 +325,23 @@ test('a waiter that judged a lock stale does not remove the fresh lock a faster 
       return realKill(pid, signal);
     });
     let lockDuringUpdate;
-    let outcome;
+    const { warnings, restore } = captureBypassWarnings();
     try {
-      outcome = await cfg.atomicConfigUpdate(async () => {
+      await cfg.atomicConfigUpdate(async () => {
         lockDuringUpdate = await readFile(lockPath, 'utf-8').catch(err => err.code);
-      }).then(() => 'written', (/** @type {any} */ err) => err.code);
+      });
       // Read before A goes away: once its pid is dead the lock is fair game.
       lockAfter = await readFile(lockPath, 'utf-8');
     } finally {
+      restore();
       mock.restoreAll();
       holder.kill();
       await new Promise(resolve => holder.on('exit', resolve));
     }
     assert.ok(interleaved, 'the interleaving point was reached');
-    assert.equal(outcome, cfg.CONFIG_LOCK_BUSY, 'B waited out the live holder and refused');
-    assert.equal(lockDuringUpdate, undefined, 'B never ran its update beside A');
-    assert.equal(lockAfter, JSON.stringify(aBody), 'A\'s fresh lock was left standing, not unlinked by B');
+    assert.equal(lockDuringUpdate, JSON.stringify(aBody), 'A\'s fresh lock was left standing, not unlinked by B');
+    assert.equal(lockAfter, JSON.stringify(aBody));
+    assert.equal(warnings.length, 1, 'B waited out the live holder and gave up once: ' + warnings.join('\n'));
   }, { lockWaitMs: 200 });
 });
 
@@ -334,18 +360,19 @@ test('a steal guard left by a crashed waiter does not block breaking a stale loc
   }, { lockWaitMs: 600_000 });
 });
 
-test('a stale lock that cannot be removed fails the write at the budget instead of spinning', async () => {
+test('a stale lock that cannot be removed falls back to the wait budget instead of spinning', async () => {
   // A non-empty directory at the lock path reads as garbled and old (stale) but
   // unlink refuses it, as it would a stale lock owned by another user in a
-  // sticky directory. The waiter must give up at the budget, not retry forever,
-  // and must not write beside it.
+  // sticky directory. The waiter must give up at the budget, not retry forever.
   await withConfigDir(async ({ cfg, path, lockPath }) => {
     mkdirSync(lockPath);
     writeFileSync(join(lockPath, 'keep'), '');
     const old = new Date(Date.now() - 60_000);
     utimesSync(lockPath, old, old);
-    await assert.rejects(cfg.saveConfig({ fresh: true }), (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY);
-    assert.deepEqual(await readJson(path), { proxy: { port: 1, apiKey: 'tc-test' }, upstreamProxy: false, accounts: [] }, 'nothing was written');
+    const { warnings, restore } = captureBypassWarnings();
+    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); }
+    assert.equal(warnings.length, 1, warnings.join('\n'));
+    assert.deepEqual(await readJson(path), { fresh: true }, 'the write still landed');
     assert.deepEqual(await readdir(lockPath), ['keep'], 'the unremovable lock was left alone');
   }, { lockWaitMs: 200 });
 });
@@ -366,11 +393,11 @@ test('a waiter does not break a stale lock while another waiter holds the break 
       }
       return realKill(pid, signal);
     });
-    try {
-      await assert.rejects(cfg.saveConfig({ fresh: true }), (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY);
-    } finally { mock.restoreAll(); }
+    const { warnings, restore } = captureBypassWarnings();
+    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); mock.restoreAll(); }
     assert.ok(interleaved, 'the interleaving point was reached');
     assert.deepEqual(await readJson(lockPath), body, 'the lock was not broken under the other breaker');
+    assert.equal(warnings.length, 1, warnings.join('\n'));
   }, { lockWaitMs: 200 });
 });
 
@@ -396,39 +423,139 @@ test('a waiter that judged a guard abandoned does not remove the fresh guard ano
       }
       return realKill(pid, signal);
     });
-    try {
-      await assert.rejects(cfg.saveConfig({ fresh: true }), (/** @type {any} */ err) => err.code === cfg.CONFIG_LOCK_BUSY);
-    } finally { mock.restoreAll(); }
+    const { warnings, restore } = captureBypassWarnings();
+    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); mock.restoreAll(); }
     assert.ok(interleaved, 'the interleaving point was reached');
+    assert.equal(warnings.length, 1, 'written around after the budget, not by removing the guard: ' + warnings.join('\n'));
     assert.equal(await readFile(guardPath, 'utf-8'), fresh, 'the other breaker\'s guard survives');
     assert.equal(await readFile(lockPath, 'utf-8'), lockBody, 'and nobody broke the lock without the guard');
   }, { lockWaitMs: 200 });
 });
 
-// The server's token writes: a write the lock refuses keeps the value and lands
-// once the lock is free, never an older value after a newer one.
-test('a retrying writer keeps a refused value and lands it once the lock is free', async () => {
-  await withConfigDir(async ({ cfg, path, lockPath }) => {
-    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }));
+// The server's token writes: a write that fails (an I/O error; the lock itself
+// no longer refuses) keeps the value and lands it on a retry.
+test('a retrying writer keeps a value whose write failed and lands it on a retry', { skip: process.getuid?.() === 0 }, async () => {
+  await withConfigDir(async ({ dir, cfg, path }) => {
+    chmodSync(dir, 0o500); // the write (and the lock) cannot be created: EACCES
     const log = [];
     let retries = 0;
     const writer = cfg.createRetryingWriter(
       (/** @type {string} */ key, /** @type {string} */ token) => cfg.atomicConfigUpdate(config => { config[key] = token; }),
       {
         log: line => log.push(line),
-        // The retry is the mechanism under test, not its pacing: the holder
-        // lets go at the first retry.
-        sleep: async () => { retries += 1; unlinkSync(lockPath); },
+        // The retry is the mechanism under test, not its pacing: the directory
+        // becomes writable at the first retry.
+        sleep: async () => { retries += 1; chmodSync(dir, 0o700); },
       },
     );
-    await writer.write('refreshToken', 'rt-2');
+    const { restore } = captureBypassWarnings();
+    try {
+      await writer.write('refreshToken', 'rt-2');
+    } finally {
+      restore();
+      chmodSync(dir, 0o700);
+    }
     assert.equal(retries, 1);
     assert.equal((await readJson(path)).refreshToken, 'rt-2');
-    assert.equal(existsSync(lockPath), false);
     assert.equal(log.length, 2, log.join('\n'));
     assert.match(log[0], /Could not save refreshToken yet .*kept in memory, retrying/);
     assert.match(log[1], /Saved refreshToken after 1 failed attempt/);
-  }, { lockWaitMs: 100 });
+  });
+});
+
+// A retry that wakes after the account was signed in again must not put the
+// older rotation over the newer credential: under the lock it writes only onto
+// a row that still holds the token it rotated from (or one it produced).
+for (const relogin of [false, true]) {
+  test(`a retried token write ${relogin ? 'skips a row signed in again meanwhile' : 'lands on a row that still holds its baseline'}`, { skip: process.getuid?.() === 0 }, async () => {
+    await withConfigDir(async ({ dir, cfg, path }) => {
+      const { applyRefreshedTokens } = await import('../src/account-pairing.js');
+      const row = { id: 'acc', name: 'a', type: 'oauth', accessToken: 'at-0', refreshToken: 'rt-0', expiresAt: 1 };
+      await writeFile(path, JSON.stringify({ proxy: { port: 1, apiKey: 'tc-test' }, upstreamProxy: false, accounts: [row] }));
+      chmodSync(dir, 0o500);
+      const writer = cfg.createRetryingWriter(
+        (/** @type {string} */ id, /** @type {any} */ pending) => cfg.atomicConfigUpdate(config => {
+          const target = config.accounts.find((/** @type {any} */ r) => r.id === id);
+          return applyRefreshedTokens(target, pending) ? undefined : cfg.SKIP_WRITE;
+        }),
+        {
+          log: () => {},
+          sleep: async () => {
+            chmodSync(dir, 0o700);
+            // `teamclaude login` commits a new credential under the same id.
+            if (relogin) await writeFile(path, JSON.stringify({ proxy: { port: 1, apiKey: 'tc-test' }, upstreamProxy: false, accounts: [{ ...row, accessToken: 'at-new', refreshToken: 'rt-relogin' }] }));
+          },
+        },
+      );
+      const { restore } = captureBypassWarnings();
+      try {
+        await writer.write('acc', { tokens: { accessToken: 'at-1', refreshToken: 'rt-1', expiresAt: 2 }, accept: new Set(['rt-0', 'rt-1']) });
+      } finally {
+        restore();
+        chmodSync(dir, 0o700);
+      }
+      const onDisk = (await readJson(path)).accounts[0];
+      assert.equal(onDisk.refreshToken, relogin ? 'rt-relogin' : 'rt-1');
+      assert.equal(onDisk.accessToken, relogin ? 'at-new' : 'at-1');
+    });
+  });
+}
+
+test('applyRefreshedTokens writes only onto a row descended from the rotation', async () => {
+  const { applyRefreshedTokens } = await import('../src/account-pairing.js');
+  const tokens = { accessToken: 'at-2', refreshToken: 'rt-2', expiresAt: 3 };
+  const accept = new Set(['rt-0', 'rt-1', 'rt-2']);
+  for (const held of ['rt-0', 'rt-1', 'rt-2']) {
+    const row = { refreshToken: held };
+    assert.equal(applyRefreshedTokens(row, { tokens, accept }), true, held);
+    assert.equal(row.refreshToken, 'rt-2');
+  }
+  const newer = { refreshToken: 'rt-relogin', accessToken: 'at-relogin' };
+  assert.equal(applyRefreshedTokens(newer, { tokens, accept }), false);
+  assert.deepEqual(newer, { refreshToken: 'rt-relogin', accessToken: 'at-relogin' });
+  // No baseline known: written as before.
+  const unknown = { refreshToken: 'anything' };
+  assert.equal(applyRefreshedTokens(unknown, { tokens, accept: null }), true);
+});
+
+test('a retrying writer drops a pending value its key no longer wants', async () => {
+  const cfg = await import('../src/config.js');
+  const log = [];
+  let wanted = true;
+  let attempts = 0;
+  const writer = cfg.createRetryingWriter(
+    async () => { attempts += 1; throw new Error('EIO'); },
+    { log: line => log.push(line), keep: () => wanted, sleep: async () => { wanted = false; } },
+  );
+  await writer.write('acct', 'tokens');
+  assert.equal(attempts, 1, 'no attempt after the key was dropped');
+  assert.match(log.at(-1) ?? '', /Dropped the unsaved acct: no longer configured/);
+  assert.deepEqual(await writer.flush(100), [], 'nothing left pending');
+});
+
+test('flush makes one immediate attempt per pending value and names what it could not save', async () => {
+  const cfg = await import('../src/config.js');
+  /** @type {Record<string, 'fail'|'ok'|'hang'>} */
+  const mode = { a: 'fail', b: 'fail' };
+  /** @type {string[]} */
+  const saved = [];
+  const writer = cfg.createRetryingWriter(
+    async (/** @type {string} */ key) => {
+      if (mode[key] === 'fail') throw new Error('EIO');
+      if (mode[key] === 'hang') return new Promise(() => {});
+      saved.push(key);
+    },
+    // The loops sleep forever: only flush can make the next attempt.
+    { log: () => {}, sleep: () => new Promise(() => {}) },
+  );
+  writer.write('a', 1);
+  writer.write('b', 2);
+  await new Promise(resolve => setImmediate(resolve));
+  mode.a = 'ok';
+  mode.b = 'hang';
+  const left = await writer.flush(50);
+  assert.deepEqual(saved, ['a']);
+  assert.deepEqual(left, ['b'], 'a stuck write is reported, and does not hold the flush past its cap');
 });
 
 test('a retrying writer writes the newest value last, whatever arrives mid-write', async () => {

@@ -277,3 +277,22 @@ export function syncRefreshedTokens(configAccounts, managerAccounts, mgrIdx, new
   setRefreshTokenExpiry(configAccounts[i], newTokens.refreshTokenExpiresAt);
   return i;
 }
+
+/**
+ * Write a pending token rotation onto the disk row of its account, but only
+ * while that row still descends from it: it holds the refresh token the
+ * rotation started from, or one the rotation produced. Anything else is a newer
+ * credential (the account signed in again while the write waited) and is kept.
+ * `accept` null means no baseline was known, and the row is written as before.
+ * True when written.
+ * @param {Record<string, any>} row
+ * @param {{ tokens: Record<string, any>, accept: Set<unknown>|null }} pending
+ */
+export function applyRefreshedTokens(row, pending) {
+  if (pending.accept && !pending.accept.has(row.refreshToken)) return false;
+  row.accessToken = pending.tokens.accessToken;
+  row.refreshToken = pending.tokens.refreshToken;
+  row.expiresAt = pending.tokens.expiresAt;
+  setRefreshTokenExpiry(row, pending.tokens.refreshTokenExpiresAt);
+  return true;
+}
