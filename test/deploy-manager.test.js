@@ -1,5 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, statSync } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, basename, dirname } from 'node:path';
 import { createDeployManager } from '../src/deploy/manager.js';
 
 const remoteUrl = 'https://github.com/dzamataev/teamclaude.git';
@@ -451,3 +455,338 @@ test('operations other than status explain how to install when metadata is absen
   ]) await assert.rejects(operation(), /teamclaude deploy install <git-url>/i);
   assert.deepEqual(fx.calls, []);
 });
+
+// The candidate suite runs beside the live proxy, so the next few tests pin the
+// isolation the default runner gives it: a fresh home and a constructed env, a
+// systemd scope when one is available, and cleanup after a failure or timeout.
+async function candidateFixture({
+  existsPaths = ['/run/systemd/system'],
+  processEnv = {},
+  testResult = { code: 0, stdout: '', stderr: '' },
+  systemdState = 'running',
+  scopeStates = ['inactive'],
+  platform = 'linux',
+} = {}) {
+  const base = await fsPromises.mkdtemp(join(tmpdir(), 'teamclaude-candidate-'));
+  const fx = fixture();
+  const layout = { ...fx.layout, platform };
+  const files = new Set(existsPaths);
+  const calls = [];
+  const events = [];
+  const logs = [];
+  const warnings = [];
+  const removals = [];
+  const states = [...scopeStates];
+  let observed = null;
+  let sleeps = 0;
+  delete fx.dependencies.runCandidateTests;
+  Object.assign(fx.dependencies, {
+    layout,
+    uid: 0,
+    candidateBaseDir: base,
+    processEnv: {
+      PATH: '/opt/node/bin:/usr/bin:/bin',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'en_US.UTF-8',
+      TEAMCLAUDE_CONFIG: '/root/.config/teamclaude.json',
+      TEAMROUTER_CONFIG: '/root/.config/teamrouter.json',
+      NODE_OPTIONS: '--max-old-space-size=64',
+      ...processEnv,
+    },
+    existsSync: path => files.has(path),
+    log: message => logs.push(message),
+    warn: message => warnings.push(message),
+    readDeployment: async () => deploymentMetadata(layout),
+    sleep: async () => { sleeps += 1; },
+    fs: {
+      mkdtemp: fsPromises.mkdtemp,
+      chmod: fsPromises.chmod,
+      rm: async (...args) => {
+        events.push('rm');
+        removals.push(args[0]);
+        return fsPromises.rm(...args);
+      },
+    },
+    run: (command, argv, options = {}) => {
+      calls.push({ command, argv, options });
+      events.push(`run ${command} ${argv[0] ?? ''}`);
+      if (command === 'systemctl' && argv[0] === 'is-system-running') {
+        return { code: systemdState === 'running' ? 0 : 1, stdout: `${systemdState}\n`, stderr: '' };
+      }
+      if (command === 'systemctl' && argv[0] === 'kill') {
+        const unit = argv[2];
+        if (!unit?.endsWith('.scope')) {
+          throw new Error(`systemctl kill received a bare unit name: ${unit}`);
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      }
+      if (command === 'systemctl' && argv[0] === 'show') {
+        const state = states.length > 1 ? states.shift() : states[0] ?? 'inactive';
+        return typeof state === 'string'
+          ? { code: 0, stdout: `${state}\n`, stderr: '' }
+          : state;
+      }
+      if (command === 'systemd-run' || command === 'choom' || command === 'nice') {
+        observed = { argv, options, mode: statSync(options.env.HOME).mode & 0o777 };
+        return testResult;
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  return {
+    base,
+    fx,
+    layout,
+    calls,
+    events,
+    logs,
+    warnings,
+    removals,
+    observed: () => observed,
+    sleeps: () => sleeps,
+    manager: createDeployManager(fx.dependencies),
+    cleanup: () => fsPromises.rm(base, { recursive: true, force: true }),
+  };
+}
+
+test('candidate tests run in a capped systemd scope with a built environment', async () => {
+  const helperPath = join(candidate.path, 'test-helpers', 'isolate-env.js');
+  const f = await candidateFixture({ existsPaths: ['/run/systemd/system', helperPath] });
+  const decoy = join(f.base, 'teamclaude-candidate-incumbent');
+  await fsPromises.mkdir(decoy, { recursive: true, mode: 0o700 });
+  await fsPromises.writeFile(join(decoy, 'sentinel'), 'keep');
+  try {
+    await f.manager.deployRef({ ref: 'master' });
+    const home = f.observed().options.env.HOME;
+    const unit = `${basename(home)}.scope`;
+    assert.equal(dirname(home), f.base);
+    assert.match(basename(home), /^teamclaude-candidate-/);
+    assert.match(unit, /^teamclaude-candidate-.+\.scope$/);
+    const testCall = f.calls.find(call => call.command === 'systemd-run');
+    assert.deepEqual(testCall.argv, [
+      '--scope', '--quiet', '--collect', `--unit=${unit}`,
+      '-p', 'MemoryMax=400M', '-p', 'MemorySwapMax=512M', '-p', 'CPUWeight=20',
+      '--', 'choom', '-n', '500', '--', 'nice', '-n', '19', '/absolute/node',
+      '--test', '--test-concurrency=1', '--test-timeout=120000',
+      '--import', './test-helpers/isolate-env.js',
+    ]);
+    assert.equal(testCall.options.cwd, candidate.path);
+    assert.equal(testCall.options.timeoutMs, 30 * 60_000);
+    assert.equal(testCall.options.stdio, 'inherit');
+    assert.equal(testCall.options.killSignal, 'SIGKILL');
+    assert.deepEqual(f.calls[0].argv, ['is-system-running'], 'detection uses the deploy process env');
+
+    const env = testCall.options.env;
+    assert.deepEqual(Object.keys(env).sort(), [
+      'HOME', 'LANG', 'LC_ALL', 'PATH', 'TMPDIR',
+      'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
+    ]);
+    assert.equal(env.HOME, home);
+    assert.equal(env.TMPDIR, env.HOME);
+    assert.equal(env.XDG_CONFIG_HOME, join(env.HOME, '.config'));
+    assert.equal(env.XDG_DATA_HOME, join(env.HOME, '.local', 'share'));
+    assert.equal(env.XDG_STATE_HOME, join(env.HOME, '.local', 'state'));
+    assert.equal(env.XDG_CACHE_HOME, join(env.HOME, '.cache'));
+    assert.equal(env.PATH, '/opt/node/bin:/usr/bin:/bin');
+    assert.equal(env.LANG, 'en_US.UTF-8');
+    assert.equal(env.LC_ALL, 'en_US.UTF-8');
+    for (const name of ['TEAMCLAUDE_CONFIG', 'TEAMROUTER_CONFIG', 'NODE_OPTIONS']) {
+      assert.equal(Object.hasOwn(env, name), false, name);
+    }
+    assert.equal(f.observed().mode, 0o700);
+    assert.deepEqual(f.removals, [home]);
+    assert.equal(existsSync(home), false);
+    assert.equal(existsSync(join(decoy, 'sentinel')), true, 'only the created home is removed');
+    assert.match(f.logs.join('\n'), /systemd scope/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('manager detection needs a running or degraded system manager', async () => {
+  const testArgs = ['--test', '--test-concurrency=1', '--test-timeout=120000'];
+  const cases = [
+    ['a degraded manager still counts', { systemdState: 'degraded' }, 'systemd-run', unit => [
+      '--scope', '--quiet', '--collect', `--unit=${unit}`,
+      '-p', 'MemoryMax=400M', '-p', 'MemorySwapMax=512M', '-p', 'CPUWeight=20',
+      '--', 'choom', '-n', '500', '--', 'nice', '-n', '19', '/absolute/node',
+    ], /systemd scope/],
+    ['a manager that is not running does not', {
+      systemdState: 'offline', existsPaths: ['/run/systemd/system', '/usr/bin/choom'],
+    }, 'choom', () => ['-n', '500', '--', 'nice', '-n', '19', '/absolute/node'], /choom and nice/],
+    ['no systemd system dir', { existsPaths: ['/usr/bin/choom'] }, 'choom', () => [
+      '-n', '500', '--', 'nice', '-n', '19', '/absolute/node',
+    ], /choom and nice/],
+    ['Linux without choom uses nice', { existsPaths: [] }, 'nice', () => [
+      '-n', '19', '/absolute/node',
+    ], /nice only/],
+    ['macOS uses nice only', {
+      platform: 'darwin', existsPaths: ['/run/systemd/system', '/usr/bin/choom'],
+    }, 'nice', () => ['-n', '19', '/absolute/node'], /nice only/],
+  ];
+  for (const [name, options, expected, prefix, logPattern] of cases) {
+    const f = await candidateFixture(options);
+    try {
+      await f.manager.deployRef({ ref: 'master' });
+      const testCall = f.calls.find(call => ['systemd-run', 'choom', 'nice'].includes(call.command));
+      const unit = `${basename(f.observed().options.env.HOME)}.scope`;
+      assert.equal(testCall.command, expected, name);
+      assert.deepEqual(testCall.argv, [...prefix(unit), ...testArgs], name);
+      assert.match(f.logs.join('\n'), logPattern, name);
+      if (!(options.existsPaths ?? ['/run/systemd/system']).includes('/run/systemd/system')) {
+        assert.equal(
+          f.calls.some(call => call.command === 'systemctl' && call.argv[0] === 'is-system-running'),
+          false,
+          name,
+        );
+      }
+    } finally {
+      await f.cleanup();
+    }
+  }
+});
+
+test('candidate memory caps accept a valid override and ignore a bad one with a warning', async () => {
+  const good = await candidateFixture({
+    processEnv: { TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX: '650M', TEAMCLAUDE_DEPLOY_TEST_SWAP_MAX: '1G' },
+  });
+  try {
+    await good.manager.deployRef({ ref: 'master' });
+    const argv = good.calls.find(call => call.command === 'systemd-run').argv;
+    assert.ok(argv.includes('MemoryMax=650M'));
+    assert.ok(argv.includes('MemorySwapMax=1G'));
+    assert.deepEqual(good.warnings, []);
+  } finally {
+    await good.cleanup();
+  }
+
+  const bad = await candidateFixture({
+    processEnv: { TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX: 'lots', TEAMCLAUDE_DEPLOY_TEST_SWAP_MAX: '512MB' },
+  });
+  try {
+    await bad.manager.deployRef({ ref: 'master' });
+    const argv = bad.calls.find(call => call.command === 'systemd-run').argv;
+    assert.ok(argv.includes('MemoryMax=400M'));
+    assert.ok(argv.includes('MemorySwapMax=512M'));
+    assert.equal(bad.warnings.length, 2);
+    assert.match(bad.warnings[0], /TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX=lots/);
+    assert.match(bad.warnings[1], /TEAMCLAUDE_DEPLOY_TEST_SWAP_MAX=512MB/);
+  } finally {
+    await bad.cleanup();
+  }
+
+  // systemd 249 rejects MemoryMax=0 but a zero swap cap is valid.
+  for (const value of ['0', '0K', '0M', '0G']) {
+    const zero = await candidateFixture({
+      processEnv: { TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX: value, TEAMCLAUDE_DEPLOY_TEST_SWAP_MAX: '0' },
+    });
+    try {
+      await zero.manager.deployRef({ ref: 'master' });
+      const argv = zero.calls.find(call => call.command === 'systemd-run').argv;
+      assert.ok(argv.includes('MemoryMax=400M'), value);
+      assert.ok(argv.includes('MemorySwapMax=0'), value);
+      assert.equal(zero.warnings.length, 1, value);
+      assert.match(zero.warnings[0], new RegExp(`TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX=${value}`), value);
+    } finally {
+      await zero.cleanup();
+    }
+  }
+});
+
+test('the isolate-env import is added only when the candidate ships the helper', async () => {
+  const helperPath = join(candidate.path, 'test-helpers', 'isolate-env.js');
+  const withHelper = await candidateFixture({ existsPaths: ['/run/systemd/system', helperPath] });
+  try {
+    await withHelper.manager.deployRef({ ref: 'master' });
+    const argv = withHelper.calls.find(call => call.command === 'systemd-run').argv;
+    assert.equal(argv[argv.indexOf('--import') + 1], './test-helpers/isolate-env.js');
+  } finally {
+    await withHelper.cleanup();
+  }
+
+  const withoutHelper = await candidateFixture();
+  try {
+    await withoutHelper.manager.deployRef({ ref: 'master' });
+    const argv = withoutHelper.calls.find(call => call.command === 'systemd-run').argv;
+    assert.equal(argv.includes('--import'), false);
+  } finally {
+    await withoutHelper.cleanup();
+  }
+});
+
+test('a timed-out candidate fails, kills the scoped unit, waits for it to drain, then removes the home', async () => {
+  for (const code of [1, 0]) {
+    const f = await candidateFixture({
+      testResult: { code, stdout: '', stderr: 'timed out', timedOut: true },
+      scopeStates: ['active', 'deactivating', 'inactive'],
+    });
+    try {
+      // Exit code 0 after the deadline must not activate: the timeout alone fails it.
+      await assert.rejects(f.manager.deployRef({ ref: 'master' }), /candidate tests timed out/);
+      const home = f.observed().options.env.HOME;
+      const unit = `${basename(home)}.scope`;
+      assert.match(unit, /^teamclaude-candidate-.+\.scope$/, `exit code ${code}`);
+      const kill = f.calls.find(call => call.command === 'systemctl' && call.argv[0] === 'kill');
+      assert.deepEqual(kill.argv, ['kill', '--signal=KILL', unit], `exit code ${code}`);
+      const shows = f.calls.filter(call => call.command === 'systemctl' && call.argv[0] === 'show');
+      assert.equal(shows.length, 3, `exit code ${code}`);
+      assert.deepEqual(shows[0].argv, ['show', '-p', 'ActiveState', '--value', unit]);
+      assert.equal(f.sleeps(), 2);
+      assert.ok(f.events.indexOf('run systemctl kill') < f.events.indexOf('run systemctl show'));
+      assert.ok(f.events.lastIndexOf('run systemctl show') < f.events.indexOf('rm'));
+      assert.equal(f.fx.calls.includes('activateCandidate'), false);
+      assert.equal(f.fx.calls.includes('restartService'), false);
+      assert.equal(f.removals.length, 1);
+      assert.equal(f.removals[0], home);
+      assert.equal(existsSync(home), false);
+    } finally {
+      await f.cleanup();
+    }
+  }
+});
+
+test('a failed scope probe does not count as drained', async () => {
+  const f = await candidateFixture({
+    testResult: { code: 1, stdout: '', stderr: 'timed out', timedOut: true },
+    scopeStates: [
+      { code: 1, stdout: '', stderr: 'D-Bus timeout' },
+      { code: 1, stdout: '', stderr: 'D-Bus timeout' },
+      'inactive',
+    ],
+  });
+  try {
+    await assert.rejects(f.manager.deployRef({ ref: 'master' }), /candidate tests timed out/);
+    const home = f.observed().options.env.HOME;
+    const shows = f.calls.filter(call => call.command === 'systemctl' && call.argv[0] === 'show');
+    assert.equal(shows.length, 3);
+    assert.equal(f.sleeps(), 2);
+    assert.ok(f.events.lastIndexOf('run systemctl show') < f.events.indexOf('rm'));
+    assert.deepEqual(f.warnings, []);
+    assert.equal(f.removals.length, 1);
+    assert.equal(f.removals[0], home);
+    assert.equal(existsSync(home), false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('a failing candidate suite is not retried, never activates, and removes its temp home', async () => {
+  const f = await candidateFixture({ testResult: { code: 3, stdout: '', stderr: 'boom' } });
+  try {
+    await assert.rejects(f.manager.deployRef({ ref: 'master' }), /candidate tests exited 3/);
+    assert.equal(
+      f.calls.filter(call => ['systemd-run', 'choom', 'nice'].includes(call.command)).length,
+      1,
+    );
+    assert.equal(f.calls.some(call => call.command === 'systemctl' && call.argv[0] === 'kill'), false);
+    assert.equal(f.fx.calls.includes('activateCandidate'), false);
+    assert.equal(f.fx.calls.includes('restartService'), false);
+    assert.equal(f.fx.metadataWrites.length, 0);
+    assert.equal(f.removals.length, 1);
+    assert.equal(f.removals[0], f.observed().options.env.HOME);
+    assert.equal(existsSync(f.removals[0]), false);
+  } finally {
+    await f.cleanup();
+  }
+});
+
