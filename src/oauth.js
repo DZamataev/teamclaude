@@ -285,8 +285,8 @@ export function isRefreshRejection(err) {
  * Opening a tunnel through a proxy has timeouts of its own, for the CONNECT and
  * for the TLS handshake over it (20s each through a routing proxy, 30s each
  * through the upstream proxy), and an attempt still opening one can run past
- * the budget. A backoff pause can still end the call up to 1s past the budget,
- * which credential-sync's STORE_RESERVE_MS absorbs. Without a budget, the whole
+ * the budget. A backoff pause that would reach the end of the budget ends the
+ * call instead of sleeping. Without a budget, the whole
  * call, attempts and backoff together, fits in `grantTimeoutMs`, three
  * REFRESH_TIMEOUT_MS by default (90s, the time three timed-out attempts used to
  * take); through a proxy, a tunnel still opening can hold it longer. A redirect
@@ -321,6 +321,9 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
     try {
       if (attempt > 0) {
         const delay = baseDelayMs * 2 ** (attempt - 1);
+        // No backoff past the budget: a pause that would use up what is left
+        // ends the call now, rather than holding every waiter until it does.
+        if (deadline - performance.now() <= delay) throw new Error('Token refresh ran out of time');
         await new Promise(resolve => setTimeout(resolve, delay));
       }
       const left = deadline - performance.now();

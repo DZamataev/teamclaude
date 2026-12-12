@@ -383,12 +383,13 @@ for (const failFirst of [false, true]) {
     const exited = new Promise((resolve) => child.on('exit', resolve));
     // Whatever fails below, the child does not outlive the test.
     t.after(() => { child.kill('SIGKILL'); });
-    await new Promise((resolve, reject) => {
+    // Bounded: a child that never says READY fails here, not at the suite timeout.
+    await bounded(new Promise((resolve, reject) => {
       child.stdout.on('data', (c) => { stdout += c; if (/^READY .*\n/m.test(stdout)) resolve(undefined); });
       child.on('exit', () => reject(new Error(`child exited early\n${stdout}\n${stderr}`)));
-    });
+    }), 20_000, `the child to say READY\n${stdout}\n${stderr}`);
     child.kill('SIGKILL');
-    await exited;
+    await bounded(exited, 10_000, 'the killed child to exit');
     assert.match(stdout, /^READY rt-new$/m, 'the child was using the new pair');
     // Killed on the near side of the durability line, or the far side of it.
     if (failFirst) {

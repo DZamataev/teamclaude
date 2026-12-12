@@ -1305,7 +1305,7 @@ async function serverCommand() {
     // finish, inside the window; without it they are cut, as they always were.
     // Relays that are not counted (see drain.js) are cut when the process exits.
     const drainSeconds = resolveDrainTimeoutSeconds(config);
-    const { idle, unsaved } = await gracefulStop({
+    const { unsaved } = await gracefulStop({
       drainSeconds,
       barrierSeconds: SHUTDOWN_TOKEN_BARRIER_SECONDS,
       closeAdmissions: () => {
@@ -1321,10 +1321,10 @@ async function serverCommand() {
       stopServices: () => localAI.stop().catch(() => {}),
       closeStores: () => closeUsageStore(usageStore),
       waitForIdle: (ms) => drain.waitForIdle(ms),
+      inFlight: () => drain.status().inFlight,
       accountManager,
       writer: tokenWriter,
     });
-    if (idle === false) console.log(`[TeamClaude] Drain deadline reached with ${drain.status().inFlight} request(s) still in flight; exiting`);
     for (const account of unsaved) {
       console.error(`[TeamClaude] The refreshed token of "${safeLine(/** @type {any} */ (account).name, 64)}" could not be saved before exit; the account may need: teamclaude login`);
     }

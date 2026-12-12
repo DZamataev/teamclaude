@@ -163,6 +163,28 @@ for (const [grantMs, finishes] of [[40_000, true], [70_000, false]]) {
 
 const REFRESH_TIMEOUT_MS = 4321; // a value no other timer in these tests uses
 
+/**
+ * Loopback egress for a test, whatever proxy the environment names: no
+ * TeamClaude upstream proxy, and loopback in NO_PROXY for Node's own env proxy
+ * (NODE_USE_ENV_PROXY), which undici re-reads per request. Restored afterwards.
+ */
+async function loopbackEgress(t) {
+  const { getUpstreamProxy, setUpstreamProxy } = await import('../src/upstream-proxy.js');
+  const prevProxy = getUpstreamProxy();
+  setUpstreamProxy(null);
+  const prev = { NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy };
+  const loopback = ['127.0.0.1', 'localhost', '::1', prev.NO_PROXY || prev.no_proxy].filter(Boolean).join(',');
+  process.env.NO_PROXY = loopback;
+  process.env.no_proxy = loopback;
+  t.after(() => {
+    setUpstreamProxy(prevProxy);
+    for (const [name, value] of Object.entries(prev)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+}
+
 /** Reject with `what` if `promise` has not settled within `ms` (a bound, not a schedule). */
 function bounded(promise, ms, what) {
   /** @type {ReturnType<typeof setTimeout>|undefined} */
@@ -266,10 +288,7 @@ async function persistedAccount(t, endpointUrl) {
   await writeFile(path, JSON.stringify({ proxy: { port: 1, apiKey: 'k' }, upstreamProxy: false, accounts: [row] }));
   // Loopback egress, whatever proxy the environment names: the grant goes
   // straight to the fake endpoint.
-  const { getUpstreamProxy, setUpstreamProxy } = await import('../src/upstream-proxy.js');
-  const prevProxy = getUpstreamProxy();
-  setUpstreamProxy(null);
-  t.after(() => setUpstreamProxy(prevProxy));
+  await loopbackEgress(t);
   const { refreshAccessToken } = await import('../src/oauth.js');
   const { createTokenPersistence } = await import('../src/account-pairing.js');
   const config = { accounts: [{ ...row }] };
@@ -371,10 +390,7 @@ test('a redirect on the grant is a failure: one POST, not followed, not retried'
   const closed = await new Promise((resolve) => { const srv = net.createServer(); srv.listen(0, '127.0.0.1', () => { const port = /** @type {any} */ (srv.address()).port; srv.close(() => resolve(port)); }); });
   const endpoint = await tokenEndpoint(t, { script: ['redirect'], redirectTo: `http://127.0.0.1:${closed}/v1/oauth/token` });
   const { refreshAccessToken } = await import('../src/oauth.js');
-  const { getUpstreamProxy, setUpstreamProxy } = await import('../src/upstream-proxy.js');
-  const prevProxy = getUpstreamProxy();
-  setUpstreamProxy(null);
-  t.after(() => setUpstreamProxy(prevProxy));
+  await loopbackEgress(t);
   await assert.rejects(
     bounded(refreshAccessToken('rt-old', endpoint.url), 10_000, 'the refresh'),
     (/** @type {any} */ err) => err.status === 307,
@@ -398,10 +414,7 @@ test('504, 504, then a slow answer: every attempt gets only what is left of one 
     return controller.signal;
   });
   const { refreshAccessToken } = await import('../src/oauth.js');
-  const { getUpstreamProxy, setUpstreamProxy } = await import('../src/upstream-proxy.js');
-  const prevProxy = getUpstreamProxy();
-  setUpstreamProxy(null);
-  t.after(() => setUpstreamProxy(prevProxy));
+  await loopbackEgress(t);
   const total = 10_000;
   const refresh = refreshAccessToken('rt-old', endpoint.url, null, { grantTimeoutMs: total });
   refresh.catch(() => {});
@@ -482,3 +495,54 @@ for (const hangs of [false, true]) {
     if (hangs) assert.equal(clock.now(), 5_000, 'the hung save was given 5 s, then the stop went on');
   });
 }
+
+// GF-1: the drain is counted from the moment admissions close. A slow first
+// quota save spends part of it instead of pushing it later, and a drain that
+// ends with requests in flight says how many at that moment.
+test('a slow first quota save shortens the drain wait, and the drain-end line counts what was in flight then', async () => {
+  const clock = fakeClock();
+  const m = manager(clock, 0);
+  let inFlight = 2;
+  /** @type {number[]} */
+  const askedToWait = [];
+  /** @type {{ at: number, line: string }[]} */
+  const said = [];
+  let quotaCalls = 0;
+  const result = await clock.run(gracefulStop({
+    drainSeconds: 20,
+    closeAdmissions: () => {},
+    cutConnections: () => {},
+    persistQuota: () => { quotaCalls += 1; return quotaCalls === 1 ? clock.sleep(3_000) : Promise.resolve(); },
+    // The requests in flight finish only after the drain: the cleanup sees none.
+    stopServices: async () => { inFlight = 0; },
+    closeStores: () => {},
+    waitForIdle: (ms) => { askedToWait.push(ms); return clock.sleep(ms).then(() => false); },
+    inFlight: () => inFlight,
+    accountManager: m, writer: idleWriter, now: clock.now, sleep: clock.sleep, log: () => {},
+    info: (line) => said.push({ at: clock.now(), line }),
+  }));
+  assert.equal(result.idle, false);
+  assert.deepEqual(askedToWait, [17_000], 'the 3 s save came out of the 20 s drain');
+  assert.deepEqual(said, [{ at: 20_000, line: '[TeamClaude] Drain deadline reached with 2 request(s) still in flight; going on with the shutdown' }]);
+});
+
+// GF-2: no backoff past the total budget. A 504 that leaves less time than the
+// next pause ends the call there, instead of sleeping through the rest.
+test('a retry pause that would outlast the budget ends the call instead of sleeping', async (t) => {
+  const endpoint = await tokenEndpoint(t, { script: ['504'] });
+  await loopbackEgress(t);
+  const { refreshAccessToken } = await import('../src/oauth.js');
+  /** @type {number[]} */
+  const pauses = [];
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (/** @type {any} */ fn, /** @type {any} */ ms, /** @type {any[]} */ ...rest) => {
+    if (ms === 500 || ms === 1_000) pauses.push(ms);
+    return realSetTimeout(fn, ms, ...rest);
+  });
+  await assert.rejects(
+    bounded(refreshAccessToken('rt-old', endpoint.url, null, { grantTimeoutMs: 400 }), 10_000, 'the refresh'),
+    /ran out of time/,
+  );
+  assert.deepEqual(endpoint.seen, ['rt-old']);
+  assert.deepEqual(pauses, [], 'the 500 ms pause was never started: 400 ms was the whole budget');
+});

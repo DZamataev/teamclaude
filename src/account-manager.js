@@ -8914,6 +8914,7 @@ export class AccountManager {
  *   pauseMs?: number,
  *   flushCapMs?: number,
  *   log?: (line: string) => void,
+ *   onDrained?: (idle: boolean) => void,
  * }} options
  * @returns {Promise<{ idle: boolean|null, unsaved: K[], granting: Record<string, any>[] }>}
  */
@@ -8921,7 +8922,7 @@ export async function settleTokensForShutdown({
   accountManager, writer, deadline, drainMs = null, waitForIdle = null,
   now = Date.now,
   sleep = ms => new Promise(resolve => { setTimeout(resolve, ms).unref?.(); }),
-  pauseMs = 1_000, flushCapMs = 5_000, log = line => console.error(line),
+  pauseMs = 1_000, flushCapMs = 5_000, log = line => console.error(line), onDrained = () => {},
 }) {
   const remaining = () => Math.max(0, deadline - now());
   /** @template T @param {Promise<T>} work @param {number} ms */
@@ -8931,6 +8932,8 @@ export async function settleTokensForShutdown({
   if (drainMs != null && waitForIdle) {
     const ms = Math.min(drainMs, remaining());
     idle = (await within(waitForIdle(ms), ms)) === true;
+    // Told the moment the wait ends, so what it reports is the state then.
+    onDrained(idle);
   }
   accountManager.closeRefreshes();
   while (remaining() > 0) {
@@ -8960,7 +8963,9 @@ export async function settleTokensForShutdown({
  *   2. save quota state (at most 5 s) and give pending token writes one try;
  *   3. without a drain, cut the connections still open (as before: after the
  *      quota save, so the requests it records are the ones that ran);
- *   4. the drain and the token barrier (settleTokensForShutdown);
+ *   4. the drain, counted from step 1 (the saves spend it, they do not push it
+ *      later), then the token barrier (settleTokensForShutdown); a drain that
+ *      ends with requests still in flight says how many, at that moment;
  *   5. the closing quota save and local services, at least 1 s each even when
  *      the budget is spent, then the stores, and a last flush.
  * One deadline for all of it, drain + `barrierSeconds`, on a monotonic clock:
@@ -8978,31 +8983,41 @@ export async function settleTokensForShutdown({
  *   waitForIdle: (ms: number) => Promise<boolean>,
  *   accountManager: { closeRefreshes(): void, pendingRefreshes(): Promise<unknown>[], refreshingAccounts(): Record<string, any>[] },
  *   writer: { flush(capMs: number): Promise<K[]>, pendingKeys(): K[] },
+ *   inFlight?: () => number,
  *   now?: () => number,
  *   sleep?: (ms: number) => Promise<unknown>,
  *   log?: (line: string) => void,
+ *   info?: (line: string) => void,
  * }} steps
  * @returns {Promise<{ idle: boolean|null, unsaved: K[], granting: Record<string, any>[] }>}
  */
 export async function gracefulStop({
   drainSeconds, barrierSeconds = 30, closeAdmissions, cutConnections, persistQuota, stopServices, closeStores,
-  waitForIdle, accountManager, writer,
+  waitForIdle, accountManager, writer, inFlight = () => 0,
   now = () => performance.now(),
   sleep = ms => new Promise(resolve => { setTimeout(resolve, ms).unref?.(); }),
   log = line => console.error(line),
+  info = line => console.log(line),
 }) {
   const deadline = now() + ((drainSeconds ?? 0) + barrierSeconds) * 1000;
   const remaining = () => Math.max(0, deadline - now());
   /** @param {Promise<unknown>} work @param {number} ms */
   const within = (work, ms) => Promise.race([work, sleep(ms)]);
+  const closedAt = now();
   closeAdmissions();
   await within(persistQuota(), Math.min(5_000, remaining()));
   await writer.flush(Math.min(5_000, remaining()));
   if (drainSeconds === null) cutConnections();
+  // The drain is counted from the moment admissions closed: the saves above
+  // spend it rather than push it later, toward the deadline a renewal started
+  // late in the drain still needs to reach the disk.
   const result = await settleTokensForShutdown({
     accountManager, writer, deadline, now, sleep, log,
-    drainMs: drainSeconds === null ? null : drainSeconds * 1000,
+    drainMs: drainSeconds === null ? null : Math.max(0, drainSeconds * 1000 - (now() - closedAt)),
     waitForIdle,
+    onDrained: (idle) => {
+      if (!idle) info(`[TeamClaude] Drain deadline reached with ${inFlight()} request(s) still in flight; going on with the shutdown`);
+    },
   });
   await within(persistQuota(), Math.max(1_000, remaining()));
   await within(stopServices(), Math.max(1_000, remaining()));
