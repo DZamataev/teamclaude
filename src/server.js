@@ -862,6 +862,18 @@ function isControlPath(path) {
     || path === '/teamrouter' || path.startsWith('/teamrouter/');
 }
 
+// The one control route an inference-scoped key may reach: a GET of the pool
+// quota, answered with the aggregate only (a friend's client reads its limits
+// there). The scope gate's exception and the route's own match both ask this,
+// so a spelling the gate lets through is one the route answers. Both prefixes:
+// an encoded `/teamrouter/` escapes the rewrite at the top of the handler.
+/** @param {import('node:http').IncomingMessage} req */
+function isQuotaRead(req) {
+  if (req.method !== 'GET') return false;
+  const path = classificationPath(req.url || '');
+  return path === '/teamclaude/quota' || path === '/teamrouter/quota';
+}
+
 /**
  * The caller of /teamclaude/status as the control plane sees it, so the
  * dashboard can hide the controls this key would be refused instead of letting
@@ -1032,8 +1044,9 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // nothing else, so every control route is refused to it, before anything
       // runs. Classified like the 404 catch-all below, so an encoded spelling or
       // the /teamrouter alias is refused too. The dashboard page is served above
-      // the gate, and the data plane is not a control route, so both stay open.
-      if (auth.scope === 'inference' && isControlPath(classificationPath(req.url || ''))) {
+      // the gate, and the data plane is not a control route, so both stay open;
+      // so does the quota read (isQuotaRead), which answers it the aggregate only.
+      if (auth.scope === 'inference' && isControlPath(classificationPath(req.url || '')) && !isQuotaRead(req)) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'a client key scoped to inference cannot reach the control plane' }));
         return;
@@ -1131,10 +1144,15 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // Tier-weighted fleet quota for lightweight consumers such as a shell or
       // Claude Code status line. Unlike /teamclaude/status this omits routing,
       // usage counters and server diagnostics, and never reaches upstream.
-      if (req.method === 'GET' && req.url === '/teamclaude/quota') {
-        const extra = hooks.getQuotaExtra?.() || {};
+      // An inference-scoped key gets the pool aggregate alone: no account
+      // names, tiers or extras.
+      if (isQuotaRead(req)) {
+        const summary = accountManager.getQuotaSummary();
+        const body = auth.scope === 'inference'
+          ? { aggregate: summary.aggregate }
+          : { ...summary, ...(hooks.getQuotaExtra?.() || {}) };
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ...accountManager.getQuotaSummary(), ...extra }, null, 2));
+        res.end(JSON.stringify(body, null, 2));
         return;
       }
 
