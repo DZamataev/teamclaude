@@ -152,6 +152,21 @@ const ROUTING_FAILURE_COOLDOWN_SECONDS = 30;
 // good is not.
 export const CREDENTIAL_REJECTED_COOLDOWNS_SECONDS = [60, 5 * 60, 15 * 60, 60 * 60];
 
+// How long a rotated token waits for its first save before it is published for
+// availability anyway, with the save still pending (see ensureTokenFresh).
+export const TOKEN_PUBLISH_WAIT_MS = 5_000;
+
+/**
+ * Saves a rotated token before the account starts using it (index.js wires the
+ * config writer). `first` settles with the outcome of the first attempt
+ * ('pending' when it failed), `final` when the generation is settled.
+ * @typedef {(account: Record<string, any>, tokens: Record<string, any>, info: { sent: string }) => {
+ *   gen: number,
+ *   first: Promise<'committed'|'committed-unlocked'|'superseded'|'coalesced'|'pending'>,
+ *   final: Promise<'committed'|'committed-unlocked'|'superseded'|'coalesced'>,
+ * }} TokenPersister
+ */
+
 // Codex model-scoped weekly buckets are keyed by slugs taken from response
 // header NAMES, so the table needs a ceiling an upstream cannot talk past.
 const MAX_CODEX_MODEL_BUCKETS = 32;
@@ -924,6 +939,10 @@ function makeAccount(acct, index, listener = null) {
     // succeeds or tokens arrive from elsewhere: the client is told this when
     // the account is then refused (server.js refusalMessage). Never persisted.
     _lastRefreshFailure: /** @type {{ at: number, reason: string, status: any } | null} */ (null),
+    // The grant in flight (ensureTokenFresh coalesces on it), and the save of a
+    // rotation published before it reached the disk (persist before publish).
+    _refreshPromise: /** @type {Promise<void> | null} */ (null),
+    _persistPending: /** @type {{ gen: number, final: Promise<string> } | null} */ (null),
   };
 }
 
@@ -1001,10 +1020,18 @@ export class AccountManager {
    * @param {Object} [opts.sessionAdvice]
    * @param {string} [opts.advisorEligibility]  'strict' (default) or 'prefer'
    * @param {{ host: string, port: number }|null} [opts.listener]  this server's own address, so an accounts[].routing that points back at it is refused (see accountRouting)
+   * @param {number} [opts.tokenPublishWaitMs]  how long a rotated token waits for its first save before it is published anyway (TOKEN_PUBLISH_WAIT_MS)
    */
-  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, refreshCoordinator = (_account, refresh, _info) => refresh(), throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting, sessionAdvice, preferSoonestWeeklyReset = false, switchOnSessionReset = true, advisorEligibility, listener = null } = {}) {
+  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, refreshCoordinator = (_account, refresh, _info) => refresh(), throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting, sessionAdvice, preferSoonestWeeklyReset = false, switchOnSessionReset = true, advisorEligibility, listener = null, tokenPublishWaitMs = TOKEN_PUBLISH_WAIT_MS } = {}) {
     // How long a just-minted token is trusted against a forced refresh.
     this._forcedRefreshFloorMs = forcedRefreshFloorMs;
+    // Persist before publish (setTokenPersister). Without a persister a rotated
+    // token is published at once and the listener saves it, as it always was.
+    /** @type {TokenPersister|null} */
+    this._tokenPersister = null;
+    this._tokenPublishWaitMs = tokenPublishWaitMs;
+    // Set by closeRefreshes() at shutdown: no new grant starts.
+    this._refreshesClosed = false;
     // Injectable for tests (mirrors Prober's probeFn); defaults to the real
     // OAuth token refresh.
     this._refreshFn = refreshFn;
@@ -7864,6 +7891,13 @@ export class AccountManager {
 
     if (!force && !isTokenExpiringSoon(account.expiresAt)) return;
 
+    // The last rotation is published but not yet on disk: renewing again now
+    // would retire the refresh token that write still carries for nothing. A
+    // routine renewal waits (the token it renews ahead of has minutes left); a
+    // forced one (a 401) or an expired token goes ahead, and its save coalesces
+    // onto the pending one's baseline.
+    if (!force && account._persistPending && !isTokenExpired(account.expiresAt)) return;
+
     // A forced refresh answers a 401, but 401s arrive in bursts: every request
     // already in flight when the token went bad comes back rejected, and each
     // one would force its own refresh. Coalescing only covers refreshes that
@@ -7881,6 +7915,8 @@ export class AccountManager {
 
     // Coalesce concurrent refreshes
     if (account._refreshPromise) return account._refreshPromise;
+    // Shutting down: what is in flight is joined above, nothing new starts.
+    if (this._refreshesClosed) return;
 
     account._refreshPromise = (async () => {
       console.log(`[TeamClaude] Refreshing token for account "${safeLine(account.name, 64)}"...`);
@@ -7936,21 +7972,60 @@ export class AccountManager {
         // Before the token changes: a token the coordinator took from the
         // store is not a rotation of ours, and brings its own date or none.
         const refreshTokenExpiresAt = expiryAfterReplacement(account, newTokens);
-        account.credential = newTokens.accessToken;
-        account.refreshToken = newTokens.refreshToken;
-        account.expiresAt = newTokens.expiresAt;
-        account.refreshTokenExpiresAt = refreshTokenExpiresAt;
-        account._lastRefreshAt = Date.now();
-        account._deadRefreshToken = null; // this token works; clear any stale guard
-        account._refreshHeldUntil = null;
-        account._refreshHeldToken = null;
-        account._lastRefreshFailure = null;
-        // Set before the listener runs: it is what lets the sync store them.
-        account._minted = minted;
-        console.log(`[TeamClaude] Token refreshed for account "${safeLine(account.name, 64)}"`);
         // The listeners persist what they are handed, so they are handed the
         // date the account now holds (no key: none, and none is saved).
-        this._onTokenRefresh?.(account.index, setRefreshTokenExpiry({ ...newTokens }, refreshTokenExpiresAt));
+        const tokens = setRefreshTokenExpiry({ ...newTokens }, refreshTokenExpiresAt);
+        const name = safeLine(account.name, 64);
+        if (!this._tokenPersister) {
+          this._publishTokens(account, tokens, minted);
+          console.log(`[TeamClaude] Token refreshed for account "${name}"`);
+          this._onTokenRefresh?.(account.index, tokens);
+          return;
+        }
+        // Persist before publish: upstream has already retired `sent`, so the
+        // new pair goes to disk before anything uses it. A first attempt that
+        // fails or outlasts TOKEN_PUBLISH_WAIT_MS publishes anyway, for
+        // availability, with the save still pending.
+        const persisted = this._tokenPersister(account, tokens, { sent });
+        /** @type {ReturnType<typeof setTimeout>|undefined} */
+        let timer;
+        const outcome = await Promise.race([
+          persisted.first,
+          new Promise((resolve) => { timer = setTimeout(() => resolve('pending'), this._tokenPublishWaitMs); timer.unref?.(); }),
+        ]);
+        clearTimeout(timer);
+        // The wait is a window of its own: a reload or a sign-in can install
+        // other tokens, or a removal renumber the fleet, while the save runs.
+        if (this.accounts[account.index] !== account || account.refreshToken !== sent) {
+          console.log(`[TeamClaude] Discarding refresh result for "${name}" — replaced while it was being saved`);
+          return;
+        }
+        if (outcome === 'superseded') {
+          // A different credential was installed on purpose (a sign-in, an
+          // import): the minted pair is dropped, and memory takes the file's.
+          console.log(`[TeamClaude] Discarding refresh result for "${name}" — the config holds a different credential`);
+          this._onTokenSuperseded?.(account);
+          return;
+        }
+        this._publishTokens(account, tokens, minted);
+        if (outcome === 'committed' || outcome === 'committed-unlocked') {
+          console.log(`[TeamClaude] Token refreshed for account "${name}"`);
+          console.log(`[TeamClaude] Token persisted for "${name}"${outcome === 'committed-unlocked' ? ' (written without the config lock)' : ''}`);
+          this._onTokenRefresh?.(account.index, tokens, { persisted: true });
+        } else {
+          console.log(`[TeamClaude] Token refreshed for account "${name}" (persistence pending)`);
+          const marker = { gen: persisted.gen, final: persisted.final };
+          account._persistPending = marker;
+          persisted.final.then((final) => {
+            // Only its own generation clears the marker: a newer one owns it now.
+            if (account._persistPending?.gen !== marker.gen) return;
+            account._persistPending = null;
+            if (final === 'committed' || final === 'committed-unlocked') {
+              console.log(`[TeamClaude] Token persisted for "${name}"${final === 'committed-unlocked' ? ' (written without the config lock)' : ''}`);
+            }
+          });
+          this._onTokenRefresh?.(account.index, tokens, { persisted: false });
+        }
       } catch (/** @type {any} */ err) {
         console.error(`[TeamClaude] Token refresh failed for "${safeLine(account.name, 64)}": ${err.message}`);
         // Why, until a refresh succeeds: what the client is told when this
@@ -8037,10 +8112,65 @@ export class AccountManager {
   }
 
   /**
-   * Set a callback to persist refreshed tokens to config.
+   * Install a rotated pair on the account (publish): from here on requests use it.
+   * @param {Record<string, any>} account
+   * @param {Record<string, any>} tokens
+   * @param {boolean} minted
+   */
+  _publishTokens(account, tokens, minted) {
+    account.credential = tokens.accessToken;
+    account.refreshToken = tokens.refreshToken;
+    account.expiresAt = tokens.expiresAt;
+    account.refreshTokenExpiresAt = tokens.refreshTokenExpiresAt ?? null;
+    account._lastRefreshAt = Date.now();
+    account._deadRefreshToken = null; // this token works; clear any stale guard
+    account._refreshHeldUntil = null;
+    account._refreshHeldToken = null;
+    account._lastRefreshFailure = null;
+    // Set before the listener runs: it is what lets the sync store them.
+    account._minted = minted;
+  }
+
+  /**
+   * Set a callback to persist refreshed tokens to config. It is called with
+   * `(index, tokens)` for tokens that still need saving, and with a third
+   * argument `{ persisted }` for a rotation the token persister already holds
+   * (saved, or its save still pending).
+   * @param {(index: number, tokens: any, info?: { persisted: boolean }) => void} callback
    */
   onTokenRefresh(callback) {
     this._onTokenRefresh = callback;
+  }
+
+  /**
+   * Save every rotated token before the account uses it (persist before publish).
+   * @param {TokenPersister|null} persister
+   */
+  setTokenPersister(persister) {
+    this._tokenPersister = persister;
+  }
+
+  /** Told of an account whose rotation was dropped because the config holds a
+   * different credential: memory should take the file's (a reload).
+   * @param {(account: Record<string, any>) => void} callback */
+  onTokenSuperseded(callback) {
+    this._onTokenSuperseded = callback;
+  }
+
+  /** Shutdown: no new grant starts; one already running is still joined. */
+  closeRefreshes() {
+    this._refreshesClosed = true;
+  }
+
+  /** The grants in flight now (shutdown waits on them).
+   * @returns {Promise<void>[]} */
+  pendingRefreshes() {
+    return this.refreshingAccounts().map(a => a._refreshPromise);
+  }
+
+  /** The accounts with a grant in flight now. */
+  refreshingAccounts() {
+    return this.accounts.filter(a => a._refreshPromise);
   }
 
   /** Replace the refresh coordinator (see the constructor option). */
@@ -8750,4 +8880,56 @@ export class AccountManager {
     for (const a of this.accounts) rollCreditCycle(a, now);
     return buildQuotaSummary(this.accounts, now);
   }
+}
+
+/**
+ * The token part of a graceful stop, after admissions are closed: wait for the
+ * drain (when configured), stop new grants, then until the deadline join every
+ * grant in flight and give every pending token write one immediate attempt,
+ * again and again, until nothing is left. Every wait is raced against the time
+ * left, so a hung grant or a write that keeps failing ends at the deadline
+ * instead of holding the process. While writes are still failing with nothing
+ * else in flight, it pauses `pauseMs` between attempts rather than spin.
+ * Returns what is still unsaved (writer keys) and the accounts whose grant was
+ * still running, for the caller to report.
+ * @template K
+ * @param {{
+ *   accountManager: { closeRefreshes(): void, pendingRefreshes(): Promise<unknown>[], refreshingAccounts(): Record<string, any>[] },
+ *   writer: { flush(capMs: number): Promise<K[]>, pendingKeys(): K[] },
+ *   deadline: number,
+ *   drainMs?: number|null,
+ *   waitForIdle?: ((ms: number) => Promise<boolean>)|null,
+ *   now?: () => number,
+ *   sleep?: (ms: number) => Promise<unknown>,
+ *   pauseMs?: number,
+ *   flushCapMs?: number,
+ * }} options
+ * @returns {Promise<{ idle: boolean|null, unsaved: K[], granting: Record<string, any>[] }>}
+ */
+export async function settleTokensForShutdown({
+  accountManager, writer, deadline, drainMs = null, waitForIdle = null,
+  now = Date.now,
+  sleep = ms => new Promise(resolve => { setTimeout(resolve, ms).unref?.(); }),
+  pauseMs = 1_000, flushCapMs = 5_000,
+}) {
+  const remaining = () => Math.max(0, deadline - now());
+  /** @template T @param {Promise<T>} work @param {number} ms */
+  const within = (work, ms) => Promise.race([work, sleep(ms).then(() => undefined)]);
+  /** @type {boolean|null} */
+  let idle = null;
+  if (drainMs != null && waitForIdle) {
+    const ms = Math.min(drainMs, remaining());
+    idle = (await within(waitForIdle(ms), ms)) === true;
+  }
+  accountManager.closeRefreshes();
+  while (remaining() > 0) {
+    const grants = accountManager.pendingRefreshes();
+    if (grants.length) await within(Promise.allSettled(grants), remaining());
+    if (remaining() <= 0) break;
+    const left = await writer.flush(Math.min(flushCapMs, remaining()));
+    const granting = accountManager.pendingRefreshes().length > 0;
+    if (!granting && left.length === 0) break;
+    if (!granting) await sleep(Math.min(pauseMs, remaining()));
+  }
+  return { idle, unsaved: writer.pendingKeys(), granting: accountManager.refreshingAccounts() };
 }

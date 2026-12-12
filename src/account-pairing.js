@@ -16,6 +16,9 @@
 
 import { sameIdentity, sameOrg } from './identity.js';
 import { setRefreshTokenExpiry } from './refresh-token-expiry.js';
+import { atomicConfigUpdate, createRetryingWriter, getConfigPath, SKIP_WRITE } from './config.js';
+import { ensureAccountIds } from './account-id.js';
+import { safeLine } from './safe-text.js';
 
 /**
  * The manager account built from config entry `acct`, or null if it has none.
@@ -279,20 +282,198 @@ export function syncRefreshedTokens(configAccounts, managerAccounts, mgrIdx, new
 }
 
 /**
+ * @typedef {{ tokens: Record<string, any>, accept: Set<string>, noInline: { importFrom: string|null, longLived: boolean } | null }} PendingRotation
+ *   `accept`: the inline refresh tokens the disk row may hold for this write to
+ *   apply (the one it rotated from, and every one it produced). `noInline`: set
+ *   when the rotation started from a row with no inline refresh token (an
+ *   `importFrom` entry): the write may then go onto a row that still has none
+ *   and still has that source mode.
+ */
+
+/**
+ * @typedef {{ from: string[], noInline: { importFrom: string|null, longLived: boolean } | null }} RotationBaseline
+ *   What the account's config row held when a rotation began, copied then (the
+ *   row object itself moves on: syncRefreshedTokens writes the new pair onto it).
+ */
+
+/**
+ * Snapshot the baseline of a rotation: the inline refresh token of the
+ * account's in-memory config row (null when no row pairs with it), and `sent`,
+ * the refresh token the grant was made with, when there is one. A row with no
+ * inline refresh token (an `importFrom` entry) records its source mode instead.
+ * @param {Record<string, any>|null} row
+ * @param {string|null} [sent]
+ * @returns {RotationBaseline}
+ */
+export function rotationBaseline(row, sent = null) {
+  const inline = typeof row?.refreshToken === 'string' && row.refreshToken ? row.refreshToken : null;
+  const from = [inline, typeof sent === 'string' && sent ? sent : null].filter((t) => t !== null);
+  return { from: [...new Set(from)], noInline: row && !inline ? sourceMode(row) : null };
+}
+
+/**
+ * The pending write for a new rotation from `baseline` (rotationBaseline, taken
+ * when the rotation began). Coalesced onto a write still pending, it keeps that
+ * one's baseline and adds its own token.
+ * @param {PendingRotation|undefined} pending
+ * @param {RotationBaseline} baseline
+ * @param {Record<string, any>} tokens
+ * @returns {PendingRotation}
+ */
+export function pendingRotation(pending, baseline, tokens) {
+  const produced = typeof tokens.refreshToken === 'string' && tokens.refreshToken ? [tokens.refreshToken] : [];
+  if (pending) return { tokens, accept: new Set([...pending.accept, ...produced]), noInline: pending.noInline };
+  return { tokens, accept: new Set([...baseline.from, ...produced]), noInline: baseline.noInline };
+}
+
+/** @param {Record<string, any>|null|undefined} row */
+function sourceMode(row) {
+  return { importFrom: typeof row?.importFrom === 'string' ? row.importFrom : null, longLived: row?.longLived === true };
+}
+
+/**
  * Write a pending token rotation onto the disk row of its account, but only
- * while that row still descends from it: it holds the refresh token the
- * rotation started from, or one the rotation produced. Anything else is a newer
- * credential (the account signed in again while the write waited) and is kept.
- * `accept` null means no baseline was known, and the row is written as before.
- * True when written.
+ * while that row still descends from it. A row with an inline refresh token
+ * must hold the one the rotation started from, or one it produced. A row with
+ * none qualifies only when the rotation also started from none, and the row's
+ * source mode (`importFrom`, `longLived`) is unchanged. Anything else is a newer
+ * credential (a sign-in, an import, a long-lived login while the write waited)
+ * and is kept. True when written.
  * @param {Record<string, any>} row
- * @param {{ tokens: Record<string, any>, accept: Set<unknown>|null }} pending
+ * @param {PendingRotation} pending
  */
 export function applyRefreshedTokens(row, pending) {
-  if (pending.accept && !pending.accept.has(row.refreshToken)) return false;
+  const inline = typeof row.refreshToken === 'string' && row.refreshToken ? row.refreshToken : null;
+  const descends = inline
+    ? pending.accept.has(inline)
+    : pending.noInline != null
+      && sourceMode(row).importFrom === pending.noInline.importFrom
+      && sourceMode(row).longLived === pending.noInline.longLived;
+  if (!descends) return false;
   row.accessToken = pending.tokens.accessToken;
   row.refreshToken = pending.tokens.refreshToken;
   row.expiresAt = pending.tokens.expiresAt;
   setRefreshTokenExpiry(row, pending.tokens.refreshTokenExpiresAt);
   return true;
+}
+
+/**
+ * The running server's token persistence: the writer that saves each account's
+ * rotated tokens to the config, the AccountManager's persister (persist before
+ * publish), what the token listener does with tokens installed any other way,
+ * and what happens when a grant's save finds another credential on disk.
+ *
+ * A save goes onto the account's disk row by entry id, under the config lock,
+ * only while that row descends from the rotation's baseline (applyRefreshedTokens),
+ * and picks up any account added on disk meanwhile so the fleet serves it.
+ * A row holding another credential is kept and the save is superseded. No row
+ * of that id while the account is still in the fleet is a fault, not a reason
+ * to drop the pair: it is said once and the save stays pending, retried.
+ * @param {{
+ *   accountManager: any,
+ *   config: { accounts: Record<string, any>[] },
+ *   reload: () => Promise<unknown>,
+ *   log?: (line: string) => void,
+ *   writerOptions?: Record<string, any>,
+ * }} deps
+ */
+export function createTokenPersistence({ accountManager, config, reload, log = (line) => console.error(line), writerOptions = {} }) {
+  /** The disk row's tokens a superseded save found, for the account to adopt. */
+  const supersededBy = new WeakMap();
+  /** Accounts already told about a missing row in this episode. */
+  const noRowReported = new WeakSet();
+  const name = (/** @type {any} */ account) => safeLine(account.name, 64);
+
+  /** @param {any} account @param {string|null} [sent] */
+  const baselineOf = (account, sent = null) => {
+    const i = configIndexFor(config.accounts, accountManager.accounts, account.index);
+    return rotationBaseline(i >= 0 ? config.accounts[i] : null, sent);
+  };
+
+  /** @param {Record<string, any>} diskConfig */
+  const pickUpDiskAccounts = (diskConfig) => {
+    // Only add, don't refresh credentials — the caller is about to write the
+    // authoritative tokens. A row the TUI is in the middle of removing is not a
+    // new account (#422).
+    const removed = removedAccountIds(config);
+    for (const diskAcct of diskConfig.accounts) {
+      if (diskAcct?.id && removed.has(diskAcct.id)) continue;
+      if (config.accounts.some(a => sameIdentity(a, diskAcct))) continue;
+      // Same object into both lists, so the account carries its entry's id;
+      // ensureAccountIds first, in case the entry brought in one this list
+      // already uses. See the matching add in sync-accounts.js.
+      config.accounts.push(diskAcct);
+      ensureAccountIds(config.accounts);
+      accountManager.addAccount(diskAcct);
+    }
+  };
+
+  const writer = createRetryingWriter((/** @type {any} */ account, /** @type {PendingRotation} */ pending) => {
+    /** @type {'committed'|'committed-unlocked'|'superseded'} */
+    let outcome = 'superseded';
+    return atomicConfigUpdate((/** @type {any} */ diskConfig, /** @type {{ locked: boolean }} */ { locked }) => {
+      pickUpDiskAccounts(diskConfig);
+      const i = account?.id ? diskConfig.accounts.findIndex((/** @type {any} */ a) => a?.id === account.id) : -1;
+      if (i < 0) {
+        if (!noRowReported.has(account)) {
+          noRowReported.add(account);
+          log(`[TeamClaude] ERROR: the refreshed token of "${name(account)}" cannot be saved: no row in ${getConfigPath()} carries its entry id. The account keeps serving on it; a restart loads the old token, which is already retired. Sign it in again (teamclaude login) to give it a row.`);
+        }
+        // Retried like a failed write: the pair is kept, the save stays pending.
+        throw new Error('no config row carries its entry id');
+      }
+      noRowReported.delete(account);
+      const row = diskConfig.accounts[i];
+      if (!applyRefreshedTokens(row, pending)) {
+        log(`[TeamClaude] Refreshed token for "${name(account)}" not saved: its row in ${getConfigPath()} now holds a different credential (signed in or imported again?), which is kept`);
+        supersededBy.set(account, { accessToken: row.accessToken, refreshToken: row.refreshToken, expiresAt: row.expiresAt, refreshTokenExpiresAt: row.refreshTokenExpiresAt ?? null });
+        return SKIP_WRITE;
+      }
+      outcome = locked ? 'committed' : 'committed-unlocked';
+    }).then(() => outcome);
+  }, {
+    describe: (/** @type {any} */ account) => `refreshed token of "${name(account)}"`,
+    // An account removed from the fleet has no row left to write to.
+    keep: (/** @type {any} */ account) => accountManager.accounts.includes(account),
+    ...writerOptions,
+  });
+
+  return {
+    writer,
+    /** The AccountManager's token persister: the baseline is the row now, and `sent`.
+     * @param {any} account @param {Record<string, any>} tokens @param {{ sent: string }} info */
+    persist(account, tokens, { sent }) {
+      const baseline = baselineOf(account, sent);
+      return writer.writeAndReport(account, (/** @type {PendingRotation|undefined} */ p) => pendingRotation(p, baseline, tokens));
+    },
+    /**
+     * Tokens installed outside a grant (updateAccountTokens: a reload, the
+     * credential store): the baseline is taken from the row before the row is
+     * moved on to them, then they are saved.
+     * @param {number} idx @param {Record<string, any>} tokens
+     */
+    installed(idx, tokens) {
+      const account = accountManager.accounts[idx];
+      if (!account) return;
+      const baseline = baselineOf(account);
+      syncRefreshedTokens(config.accounts, accountManager.accounts, idx, tokens);
+      writer.write(account, (/** @type {PendingRotation|undefined} */ p) => pendingRotation(p, baseline, tokens));
+    },
+    /**
+     * A grant whose save found another credential on disk: the account takes
+     * that row's tokens by entry id, whatever their expiry (a reload's staleness
+     * rule would keep the retired pair), or reloads when the row holds no
+     * refresh token of its own (an importFrom file, a long-lived login).
+     * @param {any} account
+     */
+    superseded(account) {
+      const disk = supersededBy.get(account);
+      supersededBy.delete(account);
+      if (disk?.refreshToken && accountManager.accounts[account.index] === account) {
+        accountManager.updateAccountTokens(account.index, disk);
+        return;
+      }
+      reload().catch((/** @type {any} */ err) => log(`[TeamClaude] Reload after a superseded refresh failed: ${err.message}`));
+    },
+  };
 }

@@ -90,7 +90,12 @@ renews first, the proxy or Claude Code, leaves the other holding a refresh
 token that no longer works: Claude Code asks for a new login, or the account
 goes into `error` here (`re-login` in the TUI). The first renewal can be the
 import itself, when the copied access token has already expired, so Claude Code
-may need a new login straight away.
+may need a new login straight away. An import of a credential the pool already
+holds (the same refresh or access token in the config) renews nothing and
+writes nothing: it prints `already in the pool as "<name>"` and exits. That
+check reads the config at that moment, so it rules out only credentials already
+pooled then, and only those whose tokens the config holds inline (not an entry
+that delegates to a file with `importFrom`).
 
 ## Delegating credentials to a file (`importFrom`)
 
@@ -137,8 +142,9 @@ teamclaude remove user@example.com --org Acme
 ## Managing accounts
 
 ```bash
-teamclaude accounts             # list accounts with tier and token status
+teamclaude accounts             # list accounts with tier and token status (never renews)
 teamclaude accounts -v          # also show token expiry times
+teamclaude accounts --refresh   # renew tokens about to expire: offline maintenance, stop the server first
 teamclaude remove <name>        # remove an account (by name or email)
 teamclaude disable <name>       # temporarily exclude it from rotation
 teamclaude enable <name>        # re-enable it (also clears a stuck error state)
@@ -151,11 +157,24 @@ teamclaude routing <name> none  # clear it
 teamclaude routing <name> --check  # test the proxy the account already has
 ```
 
-`teamclaude accounts` reads the profile, and first renews a token about to expire, only for Claude logins. Those are Anthropic's endpoints, so a Codex account's tokens and a [third-party backend](#third-party-backend-accounts)'s key are never sent there: those rows are listed as `Codex` and `third-party backend`. `teamclaude api <path>` likewise resolves a path against the account's own host: `https://chatgpt.com` for a Codex login, `upstream` for a backend. With no `--account` it uses the first Claude login, or the first Codex login for an absolute `https://chatgpt.com/…` URL; an absolute URL on a provider's own host is refused when no login of that provider is configured. Any other absolute URL is used as given, so name the account with `--account`.
+`teamclaude accounts` never renews a token: a renewal rotates the refresh token, and a running server holding the same one would be left with a dead copy. An expired one is listed as `token expired — the server renews it on next use`, and its profile is not read. `teamclaude accounts --refresh` renews the tokens about to expire, saves them under the config lock, and asks a running server to reload; it is offline maintenance, so stop the server first: running it beside a live server can race the server's own renewals. `teamclaude accounts` reads the profile, and `--refresh` renews, only for Claude logins. Those are Anthropic's endpoints, so a Codex account's tokens and a [third-party backend](#third-party-backend-accounts)'s key are never sent there: those rows are listed as `Codex` and `third-party backend`. `teamclaude api <path>` likewise resolves a path against the account's own host: `https://chatgpt.com` for a Codex login, `upstream` for a backend. With no `--account` it uses the first Claude login, or the first Codex login for an absolute `https://chatgpt.com/…` URL; an absolute URL on a provider's own host is refused when no login of that provider is configured. Any other absolute URL is used as given, so name the account with `--account`.
 
 A rename keeps quota readings, and an account removed and added back as a new entry starts with none. The first start after upgrading can still match them by name. Sessions launched with `TC_ACCT=<old name>` pin by name and need relaunching with the new one.
 
 `login`, `import`, `enable`, `disable`, `priority`, `rename` and `routing` notify a running server to reload, so credential, priority, enable/disable, name and routing changes are picked up live; the same reload (POST `/teamclaude/reload`, or **R** in the TUI) also applies hand edits to an account's `upstream`/`modelMap`. Account **removals** made on disk (`teamclaude remove` from another shell, or a hand edit) are applied by the same reload: a running account whose entry is gone from the file is dropped from the fleet, and the reload reports how many it added and how many it removed. An account added in the TUI is safe during the moment between its addition and its save — a reload that reads the file first leaves it alone rather than treating the missing row as a removal. Removing one from the TUI or through the [MCP endpoint](usage.md#mcp-endpoint)'s `remove_account` takes effect at once.
+
+## When a renewed token reaches the disk
+
+A token refresh rotates the refresh token: the moment the token endpoint answers, the one it was sent is retired. So the running server writes the new pair to the config, and syncs it to disk, before the account starts using it. The log says `Token refreshed for account "<name>"` and then `Token persisted for "<name>"` (with `(written without the config lock)` when the write had to go around a lock holder stuck past its wait). If the write fails, or takes longer than five seconds, the account uses the new pair anyway, so requests keep flowing, the log says `Token refreshed for account "<name>" (persistence pending)`, and the write is retried until it lands (`Token persisted` follows). Meanwhile the account does not renew again unless its token has expired or a request is refused with 401. A write never replaces a different credential: if the account's row was signed in again, imported, or switched to a long-lived login while the write waited, the minted pair is dropped (`Discarding refresh result … the config holds a different credential`) and the account takes that row's credential, however soon it expires. If the account has no row in the config at all while it is still running (its entry id was edited away, say), the server logs an `ERROR` naming it, keeps serving on the new pair and keeps retrying the save; a restart would load the retired token, so sign the account in again.
+
+On a graceful stop (SIGTERM, SIGINT, `q` in the TUI) the server stops taking requests, drains them if `proxy.drainTimeoutSeconds` is set, lets renewals already running finish, and retries any write still pending, all within the drain time plus 30 seconds. An account whose renewal or write did not finish in that time is named in the log (`… may need: teamclaude login`). A second signal exits at once.
+
+What can still be lost, and needs a `teamclaude login` for that account:
+
+- a kill between the token endpoint's answer and the server reading it;
+- a kill between reading it and the write landing: normally milliseconds, but on the `persistence pending` path until the retry lands, while the account is already using the new access token;
+- with callback.net signed in, a kill during the store's own work after the renewal;
+- a renewal or write still unfinished when the shutdown budget runs out.
 
 ## Syncing accounts across machines (callback.net)
 
