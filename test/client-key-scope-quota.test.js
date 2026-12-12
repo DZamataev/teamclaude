@@ -14,6 +14,11 @@ const SCOPED_KEY = 'tc-agent-inference';
 const FULL_KEY = 'tc-laptop-full';
 const EMAIL = 'owner@example.com';
 
+// Every spelling of the quota read: the gate's exception and the route agree on
+// each, for every kind of key. `%2F` is an encoded separator, which
+// classificationPath decodes, so it is the quota read too.
+const QUOTA_PATHS = ['/teamclaude/quota', '/teamrouter/quota?x=1', '/teamclaude/%71uota', '/%74eamrouter/quota', '/teamclaude%2Fquota'];
+
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
@@ -24,14 +29,14 @@ function send(port, { method = 'GET', path, key } = {}) {
     const req = http.request({ host: '127.0.0.1', port, method, path, headers: key ? { 'x-api-key': key } : {} }, (res) => {
       let text = '';
       res.on('data', c => { text += c; });
-      res.on('end', () => resolve({ status: res.statusCode, text }));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text }));
     });
     req.on('error', reject);
     req.end();
   });
 }
 
-async function withProxy(fn) {
+async function withProxy(fn, proxyOverrides = {}) {
   const hits = [];
   const upstream = http.createServer((req, res) => {
     hits.push(req.url);
@@ -55,6 +60,7 @@ async function withProxy(fn) {
         { name: 'friend', key: SCOPED_KEY, scope: 'inference' },
         { name: 'laptop', key: FULL_KEY },
       ],
+      ...proxyOverrides,
     },
     upstream: `http://127.0.0.1:${upstreamPort}`,
   };
@@ -74,9 +80,10 @@ test('an inference key reads the pool aggregate alone, in every spelling the gat
   await withProxy(async ({ port, hits, am }) => {
     const { aggregate } = am.getQuotaSummary();
     assert.ok(aggregate.fiveHour, 'the fixture has a reading to aggregate');
-    for (const path of ['/teamclaude/quota', '/teamrouter/quota?x=1', '/teamclaude/%71uota', '/%74eamrouter/quota']) {
+    for (const path of QUOTA_PATHS) {
       const res = await send(port, { path, key: SCOPED_KEY });
       assert.equal(res.status, 200, path);
+      assert.equal(res.headers['cache-control'], 'no-store', path);
       assert.deepEqual(JSON.parse(res.text), { aggregate }, path);
       assert.doesNotMatch(res.text, /owner@example|acct-uuid|warmup|max_20x/, path);
     }
@@ -110,13 +117,25 @@ test('a full key and the shared key keep the full quota payload', async () => {
   await withProxy(async ({ port, am }) => {
     const full = { ...am.getQuotaSummary(), warmup: { enabled: false } };
     for (const key of [FULL_KEY, SHARED_KEY]) {
-      for (const path of ['/teamclaude/quota', '/teamrouter/quota']) {
+      for (const path of QUOTA_PATHS) {
         const res = await send(port, { path, key });
         assert.equal(res.status, 200, `${key} ${path}`);
+        assert.equal(res.headers['cache-control'], 'no-store', `${key} ${path}`);
         const body = JSON.parse(res.text);
         assert.deepEqual(body, full, `${key} ${path}`);
         assert.equal(body.accounts[0].name, EMAIL);
       }
     }
   });
+});
+
+test('the quota read still needs a key when loopback is not exempt', async () => {
+  await withProxy(async ({ port, hits }) => {
+    for (const path of QUOTA_PATHS) {
+      const res = await send(port, { path });
+      assert.equal(res.status, 401, path);
+      assert.doesNotMatch(res.text, /aggregate/, path);
+    }
+    assert.deepEqual(hits, []);
+  }, { trustLoopback: false });
 });

@@ -849,7 +849,8 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
 ]);
 
 // What an inference-scoped key is refused: every route under the control
-// prefixes. The wildcard is what callerView reports for it.
+// prefixes, except the quota read (isQuotaRead), which answers it the pool
+// aggregate only. The wildcard is what callerView reports for it.
 const INFERENCE_REFUSED_PATHS = ['/teamclaude/*'];
 
 // Whether a classified path belongs to the control plane, under either prefix.
@@ -881,9 +882,10 @@ function isQuotaRead(req) {
  * above, so the page and the gate cannot disagree. A key-less loopback caller
  * and the shared proxy.apiKey are the operator; only a client key is refused.
  *
- * An inference-scoped key is refused every control route, so its `refused` is
- * the one wildcard entry for the whole /teamclaude/ prefix rather than a list
- * that could fall behind the routes.
+ * An inference-scoped key is refused every control route but the quota read
+ * (isQuotaRead, aggregate only), so its `refused` is the one wildcard entry for
+ * the whole /teamclaude/ prefix rather than a list that could fall behind the
+ * routes; the wildcard does not spell out that one exception.
  *
  * @param {string|null|undefined} client  the client-key name, or null
  * @param {string|null|undefined} [scope]  the key's scope from resolveClientAuth
@@ -1145,13 +1147,14 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // Claude Code status line. Unlike /teamclaude/status this omits routing,
       // usage counters and server diagnostics, and never reaches upstream.
       // An inference-scoped key gets the pool aggregate alone: no account
-      // names, tiers or extras.
+      // names, tiers or extras. Two bodies for one URL, so neither may be
+      // cached: a caching proxy in front must not hand one caller's to another.
       if (isQuotaRead(req)) {
         const summary = accountManager.getQuotaSummary();
         const body = auth.scope === 'inference'
           ? { aggregate: summary.aggregate }
           : { ...summary, ...(hooks.getQuotaExtra?.() || {}) };
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(body, null, 2));
         return;
       }
