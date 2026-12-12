@@ -100,7 +100,8 @@ function earlier(a, b) {
 /**
  * Effective pool capacity of one family: per known-weight account the larger
  * of its own family reading and its shared weekly reading, compared raw and
- * weighted by tier. `percentUsed` caps the final pool value.
+ * weighted by tier after capping that contribution at a full allowance.
+ * `percentUsed` caps the final pool value.
  * A row exists only when at least one account has its own meter; the accounts
  * without one still contribute their shared reading.
  * @param {any[]} accounts
@@ -134,7 +135,11 @@ function familyRow(accounts, family) {
       continue;
     }
     capacityWeight += weight;
-    usedWeight += weight * effective;
+    // Compare raw so overage picks the tighter window, but count at most a
+    // full allowance per account: one account's paid overage must not erase
+    // another account's remaining included capacity (as the shared aggregate
+    // measures it).
+    usedWeight += weight * Math.min(1, effective);
     if (resetAt != null && (nextResetAt == null || resetAt < nextResetAt)) nextResetAt = resetAt;
   }
   if (!ownMeter || capacityWeight === 0) return null;
