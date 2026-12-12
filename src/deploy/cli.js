@@ -12,28 +12,43 @@ teamclaude deploy uninstall [--yes] [--restore-npm|--no-restore-npm]
 teamclaude deploy help
 `;
 
+/** @param {string} message */
 function usageError(message) {
   const error = /** @type {any} */ (new Error(message));
   error.exitCode = 64;
   return error;
 }
 
+/**
+ * @param {string} command
+ * @param {string[]} argv
+ */
 function rejectExtra(command, argv) {
   if (argv.length) throw usageError(`Unexpected arguments for deploy ${command}: ${argv.join(' ')}`);
   return { command };
 }
 
+/**
+ * @param {string[]} argv
+ * @param {string} flag
+ * @param {{ value?: boolean }} [options]
+ * @returns {{ found: boolean, argv: string[], selected?: string }}
+ */
 function takeUniqueFlag(argv, flag, { value = false } = {}) {
   const indices = argv.flatMap((item, index) => item === flag ? [index] : []);
   if (indices.length > 1) throw usageError(`Duplicate option: ${flag}`);
   if (indices.length === 0) return { found: false, argv };
   const index = indices[0];
-  if (!value) return { found: true, argv: argv.toSpliced(index, 1) };
+  if (!value) return { found: true, argv: argv.filter((_, i) => i !== index) };
   const selected = argv[index + 1];
   if (!selected || selected.startsWith('--')) throw usageError(`${flag} requires a value`);
-  return { found: true, selected, argv: argv.toSpliced(index, 2) };
+  return { found: true, selected, argv: argv.filter((_, i) => i !== index && i !== index + 1) };
 }
 
+/**
+ * @param {string[]} argv
+ * @returns {any}  the parsed command and its options
+ */
 export function parseDeployArgs(argv) {
   const [command = 'help', ...rest] = argv;
   if (command === 'help') return rejectExtra('help', rest);
@@ -87,6 +102,7 @@ export function showDeployHelp(out = process.stdout) {
 
 const promptReaders = new WeakMap();
 
+/** @param {NodeJS.ReadableStream} input */
 function promptReader(input) {
   let state = promptReaders.get(input);
   if (!state) {
@@ -97,12 +113,17 @@ function promptReader(input) {
   return state;
 }
 
+/** @param {NodeJS.ReadableStream} input */
 function closePromptReader(input) {
   const state = promptReaders.get(input);
   if (state) state.lines.close();
   promptReaders.delete(input);
 }
 
+/**
+ * @param {{ input: NodeJS.ReadableStream, output: NodeJS.WritableStream, question: string, defaultValue: boolean }} options
+ * @returns {Promise<boolean|null>}
+ */
 export async function promptYesNo({ input, output, question, defaultValue }) {
   const { iterator } = promptReader(input);
   while (true) {
@@ -121,6 +142,10 @@ function defaultManager() {
   return createDeployManager({ layout: resolveDeployLayout() });
 }
 
+/**
+ * @param {any} status
+ * @param {NodeJS.WritableStream} stdout
+ */
 function printHumanStatus(status, stdout) {
   if (status.installed === false) {
     stdout.write(`Status:       not installed\nPlatform:     ${status.platform}\nRoot:         ${status.root}\n`);
@@ -144,12 +169,21 @@ function printHumanStatus(status, stdout) {
   ].join('\n'));
 }
 
+/**
+ * @param {any} result
+ * @param {NodeJS.WritableStream} output
+ */
 function printDeploymentResult(result, output) {
   if (result.commit) output.write(`Commit: ${result.commit}\n`);
   if (result.releasePath) output.write(`Release: ${result.releasePath}\n`);
   if (result.warning) output.write(`${result.warning}\n`);
 }
 
+/**
+ * @param {any} parsed
+ * @param {{ input: any, output: NodeJS.WritableStream }} streams
+ * @returns {Promise<{ code: number } | { restoreNpm: boolean }>}
+ */
 async function resolveUninstall(parsed, { input, output }) {
   const interactive = input.isTTY === true;
   if (!interactive && (!parsed.yes || parsed.restoreNpm === null)) {
@@ -183,6 +217,10 @@ async function resolveUninstall(parsed, { input, output }) {
   }
 }
 
+/**
+ * @param {string[]} argv
+ * @param {any} [options]
+ */
 export async function runDeployCli(argv, {
   input = process.stdin,
   output = process.stderr,
@@ -192,7 +230,7 @@ export async function runDeployCli(argv, {
   let parsed;
   try {
     parsed = parseDeployArgs(argv);
-  } catch (error) {
+  } catch (/** @type {any} */ error) {
     output.write(`${error.message}\n`);
     return error.exitCode || 64;
   }
@@ -201,6 +239,7 @@ export async function runDeployCli(argv, {
     return 0;
   }
 
+  /** @type {any} */
   let uninstallDecision = null;
   if (parsed.command === 'uninstall') {
     uninstallDecision = await resolveUninstall(parsed, { input, output });
@@ -250,7 +289,7 @@ export async function runDeployCli(argv, {
       for (const path of result.remainingPaths) output.write(`Remaining: ${path}\n`);
     }
     return result.ok ? 0 : 1;
-  } catch (error) {
+  } catch (/** @type {any} */ error) {
     output.write(`teamclaude deploy ${parsed.command} failed: ${error.message}\n`);
     return 1;
   }

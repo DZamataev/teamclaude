@@ -24,11 +24,17 @@ function defaultRun(command, argv, { cwd, timeoutMs = COMMAND_TIMEOUT_MS, stdio 
   };
 }
 
+/**
+ * @param {string} command
+ * @param {string[]} argv
+ * @param {{ code: number, stdout: string, stderr: string }} result
+ */
 function commandError(command, argv, result) {
   const detail = result.stderr.trim() || result.stdout.trim() || `exit ${result.code}`;
   return new Error(`${command} ${argv.join(' ')} failed (${result.code}): ${detail}`);
 }
 
+/** @param {unknown} remoteUrl */
 export function validateRemoteUrl(remoteUrl) {
   if (typeof remoteUrl !== 'string' || !remoteUrl || /[\0\r\n]/.test(remoteUrl)) {
     throw new Error('Invalid Git remote URL');
@@ -49,6 +55,7 @@ export function validateRemoteUrl(remoteUrl) {
   return remoteUrl;
 }
 
+/** @param {unknown} ref */
 export function validateRequestedRef(ref) {
   if (typeof ref !== 'string' || !ref) throw new Error('A Git ref is required');
   if (ref.startsWith('-')) throw new Error('Git refs must not start with -');
@@ -63,10 +70,15 @@ export function validateRequestedRef(ref) {
   return ref;
 }
 
+/** @param {Date} date */
 function timestamp(date) {
   return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
 }
 
+/**
+ * @param {string} parent
+ * @param {string} child
+ */
 function isBelow(parent, child) {
   const rel = relative(resolve(parent), resolve(child));
   return rel !== '' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
@@ -81,27 +93,29 @@ export function createGitReleaseStore({
 } = {}) {
   if (!layout) throw new Error('A deployment layout is required');
 
-  const runGit = (argv, options = {}) => {
+  const runGit = (/** @type {string[]} */ argv, /** @type {any} */ options = {}) => {
     const result = run('git', argv, options);
     if (result.code !== 0) throw commandError('git', argv, result);
     return result.stdout.trim();
   };
 
-  const tryGit = (argv, options = {}) => {
+  const tryGit = (/** @type {string[]} */ argv, /** @type {any} */ options = {}) => {
     const result = run('git', argv, options);
     return result.code === 0 ? result.stdout.trim() : null;
   };
 
+  /** @param {string} path */
   async function exists(path) {
     try {
       await fs.lstat(path);
       return true;
-    } catch (error) {
+    } catch (/** @type {any} */ error) {
       if (error.code === 'ENOENT') return false;
       throw error;
     }
   }
 
+  /** @param {string} remoteUrl */
   async function ensureRepository(remoteUrl) {
     const validated = validateRemoteUrl(remoteUrl);
     if (!await exists(layout.repo)) {
@@ -122,6 +136,7 @@ export function createGitReleaseStore({
     runGit(['-C', layout.repo, 'fetch', '--prune', '--tags', 'origin']);
   }
 
+  /** @param {string} ref */
   function resolveRef(ref) {
     const validated = validateRequestedRef(ref);
     const candidates = [
@@ -136,6 +151,7 @@ export function createGitReleaseStore({
     throw new Error(`Cannot resolve Git ref to a commit: ${validated}`);
   }
 
+  /** @param {string} commit */
   async function createCandidate(commit) {
     if (!/^[a-f0-9]{40}$/i.test(commit)) throw new Error(`Invalid commit: ${commit}`);
     const verified = tryGit(['-C', layout.repo, 'rev-parse', '--verify', '--quiet', `${commit}^{commit}`]);
@@ -149,6 +165,10 @@ export function createGitReleaseStore({
     return { path, commit: verified };
   }
 
+  /**
+   * @param {string} path
+   * @param {string} [label]
+   */
   async function safeRelease(path, label = 'release') {
     let target;
     try {
@@ -170,11 +190,15 @@ export function createGitReleaseStore({
     return target;
   }
 
+  /**
+   * @param {string} link
+   * @param {string} label
+   */
   async function readLink(link, label) {
     let stat;
     try {
       stat = await fs.lstat(link);
-    } catch (error) {
+    } catch (/** @type {any} */ error) {
       if (error.code === 'ENOENT') return null;
       throw error;
     }
@@ -189,6 +213,10 @@ export function createGitReleaseStore({
     };
   }
 
+  /**
+   * @param {string} link
+   * @param {string} target
+   */
   async function atomicLink(link, target) {
     const safeTarget = await safeRelease(target, basename(link));
     const temporary = `${link}.next-${process.pid}-${randomUUID()}`;
@@ -201,6 +229,10 @@ export function createGitReleaseStore({
     }
   }
 
+  /**
+   * @param {string} link
+   * @param {string|null} target
+   */
   async function restoreLink(link, target) {
     if (target === null) {
       await fs.rm(link, { force: true });
@@ -209,6 +241,7 @@ export function createGitReleaseStore({
     }
   }
 
+  /** @param {string} candidatePath */
   async function activate(candidatePath) {
     const candidate = await safeRelease(candidatePath, 'candidate');
     const original = await readSelection();
@@ -237,6 +270,7 @@ export function createGitReleaseStore({
     return { current: original.previous, previous: original.current };
   }
 
+  /** @param {{ current: string|null, previous: string|null }} selection */
   async function restoreSelection(selection) {
     if (!selection || !Object.hasOwn(selection, 'current') || !Object.hasOwn(selection, 'previous')) {
       throw new Error('A complete release selection is required');
@@ -254,6 +288,7 @@ export function createGitReleaseStore({
     }
   }
 
+  /** @param {string|null} path */
   async function describeRelease(path) {
     if (!path) return null;
     const safePath = await safeRelease(path);

@@ -54,27 +54,35 @@ function defaultRun(command, argv, { cwd, timeoutMs = 30_000, stdio = 'pipe', en
   };
 }
 
+/** @param {any} result */
 function commandFailed(result) {
   return !result || (result.code ?? result.status) !== 0;
 }
 
+/**
+ * @param {string} parent
+ * @param {string} child
+ */
 function below(parent, child) {
   const rel = relative(resolve(parent), resolve(child));
   return rel === '' || (rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel));
 }
 
+/** @param {any} backup */
 function publicBackup(backup) {
   if (!backup) return null;
   const { source, backupPath, sha256, wasRunning, restoreOnUninstall } = backup;
   return { source, backupPath, sha256, wasRunning, restoreOnUninstall };
 }
 
+/** @param {{ layout: any, nodePath: string }} options */
 function defaultRenderService({ layout, nodePath }) {
   return layout.kind === 'systemd'
     ? renderSystemdService({ layout, nodePath })
     : renderLaunchAgent({ layout, nodePath });
 }
 
+/** @param {any} [dependencies] */
 export function createDeployManager(dependencies = {}) {
   const layout = dependencies.layout;
   if (!layout) throw new Error('A deployment layout is required');
@@ -107,44 +115,44 @@ export function createDeployManager(dependencies = {}) {
   const removeOwnedLauncher = dependencies.removeOwnedLauncher || defaultRemoveOwnedLauncher;
   const removeDeploymentRoot = dependencies.removeDeploymentRoot
     || (() => fs.rm(layout.root, { recursive: true, force: false }));
-  const verifyRestoredCommand = dependencies.verifyRestoredCommand || (async resolved => {
+  const verifyRestoredCommand = dependencies.verifyRestoredCommand || (async (/** @type {any} */ resolved) => {
     const result = run(resolved.nodePath, [resolved.commandPath, 'version']);
     if (commandFailed(result)) throw new Error(`Restored command failed verification: ${resolved.commandPath} version`);
   });
-  const validateLauncher = dependencies.validateLauncher || (async path => {
+  const validateLauncher = dependencies.validateLauncher || (async (/** @type {string} */ path) => {
     try {
       const stat = await fs.lstat(path);
       if (stat.isSymbolicLink()) return { exists: true, owned: false, symlink: true };
       if (!stat.isFile()) return { exists: true, owned: false, symlink: false };
       const contents = await fs.readFile(path, 'utf8');
       return { exists: true, owned: contents.includes(`TeamClaude-Owner: ${LAUNCHER_OWNER}`), symlink: false };
-    } catch (error) {
+    } catch (/** @type {any} */ error) {
       if (error.code === 'ENOENT') return { exists: false, owned: false, symlink: false };
       throw error;
     }
   });
-  const stageLauncher = dependencies.stageLauncher || (async launcherPath => {
+  const stageLauncher = dependencies.stageLauncher || (async (/** @type {string} */ launcherPath) => {
     const directory = await fs.mkdtemp(join(tmpdir(), 'teamclaude-uninstall-'));
     const path = join(directory, 'teamclaude');
     await fs.copyFile(launcherPath, path);
     await fs.chmod(path, 0o700);
     return { path };
   });
-  const restoreStagedLauncher = dependencies.restoreStagedLauncher || (async (staged, launcherPath) => {
+  const restoreStagedLauncher = dependencies.restoreStagedLauncher || (async (/** @type {{ path: string }} */ staged, /** @type {string} */ launcherPath) => {
     await fs.mkdir(dirname(launcherPath), { recursive: true, mode: 0o755 });
     await fs.copyFile(staged.path, launcherPath);
     await fs.chmod(launcherPath, 0o755);
   });
-  const cleanupStagedLauncher = dependencies.cleanupStagedLauncher || (async staged => {
+  const cleanupStagedLauncher = dependencies.cleanupStagedLauncher || (async (/** @type {any} */ staged) => {
     if (staged?.path) await fs.rm(dirname(staged.path), { recursive: true, force: true });
   });
   const renderService = dependencies.renderService || defaultRenderService;
-  const sleep = dependencies.sleep || (milliseconds => new Promise(resolvePromise => setTimeout(resolvePromise, milliseconds)));
+  const sleep = dependencies.sleep || ((/** @type {number} */ milliseconds) => new Promise(resolvePromise => setTimeout(resolvePromise, milliseconds)));
   const now = dependencies.now || (() => new Date());
   const onStage = dependencies.onStage || (() => {});
   const uid = dependencies.uid ?? process.getuid?.();
 
-  const runCandidateTests = dependencies.runCandidateTests || (async (candidate, nodePath) => {
+  const runCandidateTests = dependencies.runCandidateTests || (async (/** @type {{ path: string }} */ candidate, /** @type {string} */ nodePath) => {
     // Serially. `node --test` defaults to one worker per core and each worker is
     // a full node process; on a small VPS running the live proxy that overcommits
     // memory and the OOM killer starts choosing victims — including, observed on
@@ -160,7 +168,7 @@ export function createDeployManager(dependencies = {}) {
     if (commandFailed(result)) throw new Error(`candidate tests exited ${result?.code ?? result?.status ?? 'unknown'}`);
   });
 
-  const checkHealth = dependencies.checkHealth || (async metadata => {
+  const checkHealth = dependencies.checkHealth || (async (/** @type {any} */ metadata) => {
     const entry = join(layout.current, 'src', 'index.js');
     const result = run(metadata.nodePath, [entry, 'status'], {
       timeoutMs: 10_000,
@@ -169,6 +177,7 @@ export function createDeployManager(dependencies = {}) {
     return !commandFailed(result);
   });
 
+  /** @param {{ remoteUrl: string, ref: string }} request */
   async function preflight({ remoteUrl, ref }) {
     onStage('preflight');
     if (layout.platform !== 'linux' && layout.platform !== 'darwin') {
@@ -189,6 +198,7 @@ export function createDeployManager(dependencies = {}) {
     return { config, bootstrap };
   }
 
+  /** @param {any} metadata */
   async function waitForHealth(metadata) {
     for (let attempt = 1; attempt <= HEALTH_ATTEMPTS; attempt += 1) {
       const serviceState = await service.status();
@@ -207,6 +217,10 @@ export function createDeployManager(dependencies = {}) {
     return metadata;
   }
 
+  /**
+   * @param {any} candidateError
+   * @param {any} rollbackError
+   */
   function rollbackAggregate(candidateError, rollbackError) {
     const logCommand = layout.kind === 'systemd'
       ? 'teamclaude deploy logs --no-follow'
@@ -217,6 +231,11 @@ export function createDeployManager(dependencies = {}) {
     );
   }
 
+  /**
+   * @param {any} selection
+   * @param {any} metadata
+   * @param {any} candidateError
+   */
   async function restoreRuntime(selection, metadata, candidateError) {
     try {
       await store.restoreSelection(selection);
@@ -228,6 +247,7 @@ export function createDeployManager(dependencies = {}) {
     throw candidateError;
   }
 
+  /** @param {{ remoteUrl: string, ref?: string }} request */
   async function install({ remoteUrl, ref = 'master' }) {
     const { bootstrap } = await preflight({ remoteUrl, ref });
     const existingMetadata = await readDeployment(layout);
@@ -289,27 +309,28 @@ export function createDeployManager(dependencies = {}) {
         launcherPath: launcherSelection.path,
         entryPath: join(layout.current, 'src', 'index.js'),
       });
-    } catch (candidateError) {
+    } catch (/** @type {any} */ candidateError) {
       if (!serviceTakeoverAttempted && !candidateActivated) throw candidateError;
+      /** @type {any[]} */
       const rollbackErrors = [];
       if (serviceTakeoverAttempted) {
         try {
           await service.restore(serviceBackup);
-        } catch (error) {
+        } catch (/** @type {any} */ error) {
           rollbackErrors.push(error);
         }
       }
       if (candidateActivated) {
         try {
           await store.restoreSelection(originalSelection);
-        } catch (error) {
+        } catch (/** @type {any} */ error) {
           rollbackErrors.push(error);
         }
       }
       if (rollbackErrors.length === 0) {
         try {
           await waitForHealth(provisionalMetadata);
-        } catch (error) {
+        } catch (/** @type {any} */ error) {
           rollbackErrors.push(error);
         }
       }
@@ -348,7 +369,7 @@ export function createDeployManager(dependencies = {}) {
   }
 
   /** @returns {Promise<any>} */
-  async function deployRef({ ref }) {
+  async function deployRef(/** @type {{ ref: string }} */ { ref }) {
     const metadata = await requireMetadata();
     validateRequestedRef(ref);
     await store.ensureRepository(metadata.remoteUrl);
@@ -361,7 +382,7 @@ export function createDeployManager(dependencies = {}) {
     try {
       await service.restart();
       await waitForHealth(metadata);
-    } catch (candidateError) {
+    } catch (/** @type {any} */ candidateError) {
       return restoreRuntime(originalSelection, metadata, candidateError);
     }
     await writeDeployment(layout, { ...metadata, requestedRef: ref });
@@ -382,7 +403,7 @@ export function createDeployManager(dependencies = {}) {
     try {
       await service.restart();
       await waitForHealth(metadata);
-    } catch (candidateError) {
+    } catch (/** @type {any} */ candidateError) {
       return restoreRuntime(originalSelection, metadata, candidateError);
     }
     return { ok: true, current: selection.current, previous: selection.previous };
@@ -479,7 +500,7 @@ export function createDeployManager(dependencies = {}) {
       try {
         await restoreGlobalNpm(resolvedNpm, { run });
         npmRestored = true;
-      } catch (error) {
+      } catch (/** @type {any} */ error) {
         if (stagedLauncher) await restoreStagedLauncher(stagedLauncher, metadata.launcherPath).catch(() => {});
         await cleanupStagedLauncher(stagedLauncher).catch(() => {});
         throw new Error(
@@ -511,7 +532,7 @@ export function createDeployManager(dependencies = {}) {
       await assertSafeRootRemoval(layout, metadata);
       commitBoundary = true;
       await removeDeploymentRoot(layout.root);
-    } catch (primaryError) {
+    } catch (/** @type {any} */ primaryError) {
       if (commitBoundary) {
         if (restoreNpm) await verifyRestoredCommand(resolvedNpm).catch(() => {});
         await cleanupStagedLauncher(stagedLauncher).catch(() => {});
@@ -536,7 +557,7 @@ export function createDeployManager(dependencies = {}) {
         if (stagedLauncher) await restoreStagedLauncher(stagedLauncher, metadata.launcherPath);
         await service.start();
         await waitForHealth(metadata);
-      } catch (error) {
+      } catch (/** @type {any} */ error) {
         compensationErrors.push(error);
       }
       await cleanupStagedLauncher(stagedLauncher).catch(() => {});
@@ -549,7 +570,7 @@ export function createDeployManager(dependencies = {}) {
     if (restoreNpm) {
       try {
         await verifyRestoredCommand(resolvedNpm);
-      } catch (error) {
+      } catch (/** @type {any} */ error) {
         await cleanupStagedLauncher(stagedLauncher).catch(() => {});
         return {
           ok: false,

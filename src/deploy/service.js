@@ -22,6 +22,7 @@ function defaultRun(command, argv, { stdio = 'pipe', timeoutMs = 30_000 } = {}) 
   };
 }
 
+/** @param {unknown} value */
 function xmlEscape(value) {
   return String(value)
     .replace(/&/g, '&amp;')
@@ -29,6 +30,7 @@ function xmlEscape(value) {
     .replace(/>/g, '&gt;');
 }
 
+/** @param {string} nodePath */
 function servicePath(nodePath) {
   return [...new Set([
     dirname(nodePath), '/usr/local/bin', '/opt/homebrew/bin',
@@ -41,6 +43,7 @@ export function isDeploymentOwnedDefinition(text = '') {
     || new RegExp(`<key>TeamClaudeOwner</key>\\s*<string>${DEPLOYMENT_OWNER}</string>`).test(text);
 }
 
+/** @param {{ layout: any, nodePath: string }} options */
 export function renderSystemdService({ layout, nodePath }) {
   return `# TeamClaude-Owner: ${DEPLOYMENT_OWNER}
 [Unit]
@@ -64,6 +67,7 @@ WantedBy=multi-user.target
 `;
 }
 
+/** @param {{ layout: any, nodePath: string }} options */
 export function renderLaunchAgent({ layout, nodePath }) {
   const args = [nodePath, join(layout.current, 'src', 'index.js'), 'server', '--headless'];
   const env = {
@@ -104,14 +108,20 @@ ${Object.entries(env).map(([key, value]) => `    <key>${key}</key>\n    <string>
 `;
 }
 
+/** @param {Date} date */
 function timestamp(date) {
   return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
 }
 
+/** @param {string|Buffer} contents */
 function sha256(contents) {
   return createHash('sha256').update(contents).digest('hex');
 }
 
+/**
+ * @param {string} parent
+ * @param {string} child
+ */
 function below(parent, child) {
   const rel = relative(resolve(parent), resolve(child));
   return rel !== '' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
@@ -129,7 +139,7 @@ export function createDeployServiceAdapter({
   const domain = `gui/${uid}`;
   const serviceTarget = `${domain}/${SERVICE_LABEL}`;
 
-  const checked = (command, argv, options = {}) => {
+  const checked = (/** @type {string} */ command, /** @type {string[]} */ argv, /** @type {any} */ options = {}) => {
     const result = run(command, argv, options);
     if (result.code !== 0) {
       const detail = result.stderr.trim() || result.stdout.trim() || `exit ${result.code}`;
@@ -138,11 +148,12 @@ export function createDeployServiceAdapter({
     return result;
   };
 
+  /** @param {string} path */
   async function exists(path) {
     try {
       await fs.lstat(path);
       return true;
-    } catch (error) {
+    } catch (/** @type {any} */ error) {
       if (error.code === 'ENOENT') return false;
       throw error;
     }
@@ -161,6 +172,11 @@ export function createDeployServiceAdapter({
     return contents;
   }
 
+  /**
+   * @param {string} path
+   * @param {string} contents
+   * @param {number} [mode]
+   */
   async function atomicWrite(path, contents, mode = 0o644) {
     await fs.mkdir(dirname(path), { recursive: true });
     const temporary = `${path}.next-${process.pid}-${randomUUID()}`;
@@ -173,6 +189,7 @@ export function createDeployServiceAdapter({
     }
   }
 
+  /** @param {string} contents */
   async function validateDefinition(contents) {
     const directory = await fs.mkdtemp(join(tmpdir(), 'teamclaude-service-'));
     const file = join(directory, layout.kind === 'systemd' ? UNIT_NAME : `${SERVICE_LABEL}.plist`);
@@ -235,6 +252,7 @@ export function createDeployServiceAdapter({
     };
   }
 
+  /** @param {any} backup */
   async function validateBackup(backup) {
     if (!backup) return null;
     if (backup.source !== layout.serviceFile || !below(layout.backups, backup.backupPath)) {
@@ -259,6 +277,7 @@ export function createDeployServiceAdapter({
     }
   }
 
+  /** @param {string} contents */
   async function install(contents) {
     if (!isDeploymentOwnedDefinition(contents)) throw new Error('Refusing to install an unowned deployment service definition');
     await atomicWrite(layout.serviceFile, contents, 0o644);
@@ -290,6 +309,7 @@ export function createDeployServiceAdapter({
     return { removed: true };
   }
 
+  /** @param {any} backup */
   async function restore(backup) {
     if (!backup) {
       if (await exists(layout.serviceFile)) await fs.rm(layout.serviceFile);

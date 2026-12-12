@@ -195,13 +195,14 @@ const DEPLOYMENT_OWNED_REFUSAL = Object.freeze({
   deploymentOwned: true,
 });
 
+/** @param {string} file */
 async function refuseDeploymentOwned(file) {
   try {
     return isDeploymentOwnedDefinition(await readFile(file, 'utf8'))
       ? { ...DEPLOYMENT_OWNED_REFUSAL }
       : null;
   } catch (error) {
-    if (error.code === 'ENOENT') return null;
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return null;
     throw error;
   }
 }

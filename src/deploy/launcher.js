@@ -20,6 +20,11 @@ import { currentVersion, installKind as detectInstallKind, PKG_NAME } from '../u
 
 export const LAUNCHER_OWNER = 'teamclaude-git-deploy-v1';
 
+/**
+ * @param {string} command
+ * @param {string} [pathEnv]
+ * @returns {string|null}
+ */
 function defaultFindExecutable(command, pathEnv = process.env.PATH || '') {
   for (const directory of pathEnv.split(':').filter(Boolean)) {
     const candidate = resolve(directory, command);
@@ -31,6 +36,7 @@ function defaultFindExecutable(command, pathEnv = process.env.PATH || '') {
   return null;
 }
 
+/** @param {string} path */
 function defaultIsExecutable(path) {
   try {
     accessSync(path, constants.X_OK);
@@ -40,16 +46,27 @@ function defaultIsExecutable(path) {
   }
 }
 
+/** @param {any} value */
 function commandSucceeded(value) {
   return value && !value.error && (value.code ?? value.status) === 0;
 }
 
+/**
+ * @param {string} command
+ * @param {string[]} argv
+ * @param {any} value
+ */
 function commandError(command, argv, value) {
   const detail = String(value?.stderr || value?.error?.message || '').trim();
   const code = value?.code ?? value?.status ?? 'unknown';
   return new Error(`${command} ${argv.join(' ')} failed with exit code ${code}${detail ? `: ${detail}` : ''}`);
 }
 
+/**
+ * @param {string} command
+ * @param {string[]} argv
+ * @param {import('node:child_process').SpawnSyncOptions} [options]
+ */
 function defaultRun(command, argv, options = {}) {
   const value = spawnSync(command, argv, { encoding: 'utf8', ...options });
   return { ...value, code: value.status };
@@ -97,6 +114,7 @@ export function discoverBootstrap({
   return { nodePath, npmPath, invokedCommandPath, installKind: resolvedInstallKind, packageVersion };
 }
 
+/** @param {string} directory */
 function isVersionOwnedDirectory(directory) {
   const normalized = directory.replaceAll('\\', '/');
   return [
@@ -107,10 +125,11 @@ function isVersionOwnedDirectory(directory) {
   ].some(fragment => normalized.includes(fragment));
 }
 
+/** @param {{ layout: any, pathEnv?: string, access?: (directory: string) => boolean }} options */
 export function chooseLauncherPath({
   layout,
   pathEnv = process.env.PATH || '',
-  access = directory => {
+  access = (directory) => {
     try {
       accessSync(directory, constants.W_OK | constants.X_OK);
       return true;
@@ -137,10 +156,12 @@ export function chooseLauncherPath({
   };
 }
 
+/** @param {unknown} value */
 function shellQuote(value) {
   return `'${String(value).replaceAll("'", `'"'"'`)}'`;
 }
 
+/** @param {{ nodePath: string, entryPath: string }} paths */
 export function renderLauncher({ nodePath, entryPath }) {
   return [
     '#!/bin/sh',
@@ -199,7 +220,7 @@ export async function handoffLauncher({
   try {
     await rename(stagedPath, launcherPath);
     onEvent('rename', stagedPath, launcherPath);
-  } catch (error) {
+  } catch (/** @type {any} */ error) {
     throw new Error(`Could not publish launcher; staged launcher remains available at ${stagedPath}: ${error.message}`, { cause: error });
   }
   const verification = run(launcherPath, ['version']);
@@ -213,15 +234,20 @@ export async function handoffLauncher({
   };
 }
 
+/**
+ * @param {string} path
+ * @param {(path: string) => Promise<boolean>|boolean} exists
+ */
 async function pathExists(path, exists) {
   return Boolean(await exists(path));
 }
 
+/** @param {any} options */
 export async function resolveNpmRestore({
   npmRestore,
   nodePath,
   run = defaultRun,
-  exists = async path => existsSync(path),
+  exists = async (/** @type {string} */ path) => existsSync(path),
   pathEnv = process.env.PATH || '',
   findExecutable = defaultFindExecutable,
 }) {
@@ -248,6 +274,10 @@ export async function resolveNpmRestore({
   return { packageSpec, nodePath, npmPath, commandPath: join(prefix, 'bin', 'teamclaude') };
 }
 
+/**
+ * @param {{ packageSpec: string, nodePath: string, npmPath: string, commandPath: string }} resolved
+ * @param {{ run?: (command: string, argv: string[], options?: any) => any }} [options]
+ */
 export async function restoreGlobalNpm(resolved, { run = defaultRun } = {}) {
   const installArgs = ['install', '--global', resolved.packageSpec];
   const installed = run(resolved.nodePath, [resolved.npmPath, ...installArgs], { stdio: 'inherit' });
@@ -257,10 +287,15 @@ export async function restoreGlobalNpm(resolved, { run = defaultRun } = {}) {
   return { ...resolved };
 }
 
+/**
+ * @param {import('node:fs').Stats} left
+ * @param {import('node:fs').Stats} right
+ */
 function sameFile(left, right) {
   return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode;
 }
 
+/** @param {any} options */
 export async function removeOwnedLauncher({
   launcherPath,
   readFile = fsReadFile,
@@ -270,7 +305,7 @@ export async function removeOwnedLauncher({
   let before;
   try {
     before = await stat(launcherPath);
-  } catch (error) {
+  } catch (/** @type {any} */ error) {
     if (error.code === 'ENOENT') return { removed: false, preserved: false };
     throw error;
   }

@@ -315,6 +315,7 @@ function lockWaitMs() {
 // Identity of the current holder, for telling "someone else took their turn"
 // from "the same process is still sitting here". Null when the lock is gone or
 // says nothing about who holds it.
+/** @param {string} lockPath */
 function lockHolder(lockPath) {
   try {
     const { pid, at } = JSON.parse(readFileSync(lockPath, 'utf8'));

@@ -7,16 +7,26 @@ import { getConfigPath } from '../config.js';
 export const DEPLOYMENT_SCHEMA_VERSION = 1;
 const PACKAGE_NAME = '@karpeleslab/teamclaude';
 
+/**
+ * @param {string} parent
+ * @param {string} candidate
+ */
 function isAtOrBelow(parent, candidate) {
   const rel = relative(resolve(parent), resolve(candidate));
   return rel === '' || (!rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) && rel !== '..' && !isAbsolute(rel));
 }
 
+/**
+ * @param {string} platform
+ * @param {string} home
+ */
 function platformRoot(platform, home) {
   return platform === 'linux'
     ? '/opt/teamclaude'
     : join(home, 'Library', 'Application Support', 'TeamClaude', 'deploy');
 }
+
+/** @typedef {ReturnType<typeof resolveDeployLayout>} DeployLayout */
 
 export function resolveDeployLayout({
   platform = process.platform,
@@ -52,18 +62,23 @@ export function resolveDeployLayout({
   });
 }
 
+/**
+ * @param {DeployLayout} layout
+ * @param {{ uid?: number }} [options]
+ */
 export function assertMutationAllowed(layout, { uid = process.getuid?.() } = {}) {
   if (layout.platform === 'linux' && uid !== 0) {
     throw new Error('teamclaude deploy mutations require root on Linux');
   }
 }
 
+/** @param {any} config */
 export function validateInstallConfig(config) {
   if (!config) return { ok: false, reason: 'config not found' };
   if (!Array.isArray(config.accounts) || config.accounts.length === 0) {
     return { ok: false, reason: 'no accounts configured' };
   }
-  const usable = config.accounts.some(account => {
+  const usable = config.accounts.some((/** @type {any} */ account) => {
     if (!account || account.disabled) return false;
     if (account.type === 'apikey') return !!account.apiKey;
     if (account.type === 'oauth') {
@@ -76,25 +91,34 @@ export function validateInstallConfig(config) {
     : { ok: false, reason: 'no enabled account has usable credentials' };
 }
 
+/**
+ * @param {unknown} value
+ * @param {string} field
+ */
 function requireString(value, field) {
   if (typeof value !== 'string' || value.length === 0) {
     throw new Error(`Invalid deployment metadata field: ${field}`);
   }
 }
 
+/** @param {unknown} remoteUrl */
 function validateRemoteWithoutCredentials(remoteUrl) {
   requireString(remoteUrl, 'remoteUrl');
   try {
-    const parsed = new URL(remoteUrl);
+    const parsed = new URL(/** @type {string} */ (remoteUrl));
     if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && (parsed.username || parsed.password)) {
       throw new Error('Deployment remote URL must not contain credentials');
     }
-  } catch (error) {
+  } catch (/** @type {any} */ error) {
     if (error.message.includes('credentials')) throw error;
     // SCP-style Git remotes are intentionally not URL-parsed here.
   }
 }
 
+/**
+ * @param {DeployLayout} layout
+ * @param {any} value
+ */
 function validateMetadata(layout, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('Invalid deployment metadata object');
@@ -143,23 +167,28 @@ function validateMetadata(layout, value) {
   return value;
 }
 
+/** @param {DeployLayout} layout */
 export async function readDeployment(layout) {
   let text;
   try {
     text = await readFile(layout.metadataFile, 'utf8');
-  } catch (error) {
+  } catch (/** @type {any} */ error) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
   let value;
   try {
     value = JSON.parse(text);
-  } catch (error) {
+  } catch (/** @type {any} */ error) {
     throw new Error(`Cannot parse deployment metadata ${layout.metadataFile}: ${error.message}`, { cause: error });
   }
   return validateMetadata(layout, value);
 }
 
+/**
+ * @param {DeployLayout} layout
+ * @param {any} value
+ */
 export async function writeDeployment(layout, value) {
   validateMetadata(layout, value);
   await mkdir(layout.root, { recursive: true, mode: 0o755 });
@@ -173,6 +202,10 @@ export async function writeDeployment(layout, value) {
   }
 }
 
+/**
+ * @param {DeployLayout} layout
+ * @param {any} metadata
+ */
 export async function assertSafeRootRemoval(layout, metadata) {
   const expectedRoot = platformRoot(layout.platform, layout.home);
   if (resolve(layout.root) !== resolve(expectedRoot)) {
