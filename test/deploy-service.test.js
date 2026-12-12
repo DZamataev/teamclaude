@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   DEPLOYMENT_OWNER,
+  ServiceStateUnknownError,
   createDeployServiceAdapter,
   isDeploymentOwnedDefinition,
   renderLaunchAgent,
@@ -163,6 +164,63 @@ test('a timed-out restart that settles failed reports the final state', async (t
   };
   const adapter = createDeployServiceAdapter({ layout: layout(home, 'linux'), run, sleep: async () => {} });
   await assert.rejects(adapter.restart(), /final state failed\/failed/);
+});
+
+test('an auto-restart sample is not treated as a final state', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'tc-deploy-service-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const showStates = [
+    { code: 0, stdout: 'ActiveState=activating\nSubState=auto-restart\nJob=\n', stderr: '' },
+    { code: 0, stdout: 'ActiveState=active\nSubState=running\nJob=\n', stderr: '' },
+  ];
+  let sleeps = 0;
+  const run = (command, argv) => {
+    if (argv[0] === 'restart') return { code: 1, stdout: '', stderr: 'timed out', timedOut: true };
+    if (argv[0] === 'show') return showStates.shift();
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const adapter = createDeployServiceAdapter({
+    layout: layout(home, 'linux'), run, sleep: async () => { sleeps += 1; },
+  });
+  await adapter.restart();
+  assert.equal(showStates.length, 0);
+  assert.equal(sleeps, 1);
+});
+
+test('an auto-restart sample that ends failed is a known failure', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'tc-deploy-service-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const showStates = [
+    { code: 0, stdout: 'ActiveState=activating\nSubState=auto-restart\nJob=\n', stderr: '' },
+    { code: 0, stdout: 'ActiveState=failed\nSubState=failed\nJob=\n', stderr: '' },
+  ];
+  const run = (command, argv) => {
+    if (argv[0] === 'restart') return { code: 1, stdout: '', stderr: 'timed out', timedOut: true };
+    if (argv[0] === 'show') return showStates.shift();
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const adapter = createDeployServiceAdapter({ layout: layout(home, 'linux'), run, sleep: async () => {} });
+  await assert.rejects(adapter.restart(), error => {
+    assert.equal(error instanceof ServiceStateUnknownError, false);
+    assert.match(error.message, /final state failed\/failed/);
+    return true;
+  });
+});
+
+test('a restart whose state never settles reports state unknown', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'tc-deploy-service-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const run = (command, argv) => {
+    if (argv[0] === 'restart') return { code: 1, stdout: '', stderr: 'timed out', timedOut: true };
+    if (argv[0] === 'show') return { code: 1, stdout: '', stderr: 'D-Bus timeout' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const adapter = createDeployServiceAdapter({ layout: layout(home, 'linux'), run, sleep: async () => {} });
+  await assert.rejects(adapter.restart(), error => {
+    assert.equal(error instanceof ServiceStateUnknownError, true);
+    assert.equal(error.code, 'SERVICE_STATE_UNKNOWN');
+    return true;
+  });
 });
 
 test('LaunchAgent stop, start, restart, status, and logs use the user domain', async (t) => {

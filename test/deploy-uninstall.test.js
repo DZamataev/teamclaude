@@ -47,6 +47,7 @@ function uninstallFixture({ version = '1.1.13', restoreOnUninstall = true, wasRu
       status: async () => { calls.push('verifyPriorService'); return { installed: true, running: wasRunning }; },
       install: async () => calls.push('restoreDeploymentDefinition'),
       start: async () => calls.push('restartDeploymentService'),
+      mainPid: async () => 7000,
     },
     resolveNpmRestore: async () => { calls.push('resolveNpmRestore'); return resolved; },
     stageLauncher: async () => { calls.push('stageOwnedLauncher'); return { path: '/tmp/staged-teamclaude' }; },
@@ -56,7 +57,7 @@ function uninstallFixture({ version = '1.1.13', restoreOnUninstall = true, wasRu
     verifyRestoredCommand: async () => calls.push('verifyRestoredNpmCommand'),
     restoreStagedLauncher: async () => calls.push('restoreStagedLauncher'),
     cleanupStagedLauncher: async () => calls.push('cleanupStagedLauncher'),
-    checkHealth: async () => { calls.push('verifyDeploymentHealth'); return true; },
+    checkHealth: async () => { calls.push('verifyDeploymentHealth'); return 7000; },
     sleep: async () => {},
     run: () => ({ code: 0, stdout: '', stderr: '' }),
   };
