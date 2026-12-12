@@ -4,6 +4,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import http from 'node:http';
+import { performance } from 'node:perf_hooks';
 import { proxyFetch } from './upstream-fetch.js';
 import { envVar } from './brand.js';
 import { creditCount } from './codex-usage.js';
@@ -285,14 +286,15 @@ export function isRefreshRejection(err) {
  * for the TLS handshake over it (20s each through a routing proxy, 30s each
  * through the upstream proxy), and an attempt still opening one can run past
  * the budget. A backoff pause can still end the call up to 1s past the budget,
- * which credential-sync's STORE_RESERVE_MS absorbs. Without a budget, one sent
- * attempt may take `grantTimeoutMs`, three REFRESH_TIMEOUT_MS by default (90s,
- * the time three timed-out attempts used to take); through a proxy, a tunnel
- * still opening can hold it longer.
+ * which credential-sync's STORE_RESERVE_MS absorbs. Without a budget, the whole
+ * call, attempts and backoff together, fits in `grantTimeoutMs`, three
+ * REFRESH_TIMEOUT_MS by default (90s, the time three timed-out attempts used to
+ * take); through a proxy, a tunnel still opening can hold it longer. A redirect
+ * is not followed: the 3xx is a failure, not retried.
  * @param {string} refreshToken
  * @param {string} [endpoint]
  * @param {import('./account-routing.js').RoutingProxy|null} [routing]
- * @param {{ budgetMs?: number, grantTimeoutMs?: number }} [opts]  `grantTimeoutMs`: how long one sent attempt may take (see below)
+ * @param {{ budgetMs?: number, grantTimeoutMs?: number }} [opts]  `grantTimeoutMs`: how long the whole call may take (see below)
  */
 export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_ENDPOINT, routing = null, { budgetMs = Infinity, grantTimeoutMs = undefined } = {}) {
   const maxRetries = 2;
@@ -305,13 +307,15 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
   // But a grant that went out may already have rotated the token upstream: an
   // attempt aborted at REFRESH_TIMEOUT_MS and sent again presents a retired
   // refresh token (a reuse), and the answer that was coming is lost with the
-  // only working token. So a sent attempt is never cut short and resent: it
-  // gets the time all the attempts used to share (`grantTimeoutMs`, three
-  // REFRESH_TIMEOUT_MS by default, so a hung call wedges no longer than
-  // before), and only a failure that proves nothing was sent is retried.
+  // only working token. So a sent attempt is never cut short and resent, and
+  // only a failure that proves nothing was sent is retried (or a 5xx, as
+  // upstream has it). The whole call, every attempt and backoff included, fits
+  // in one budget: `grantTimeoutMs`, three REFRESH_TIMEOUT_MS by default (so a
+  // hung call wedges no longer than three timed-out attempts used to), and the
+  // lock's `budgetMs` when that is shorter. Each attempt gets what is left.
   const timeoutMs = Number(envVar('REFRESH_TIMEOUT_MS')) || 30_000;
-  const attemptMs = grantTimeoutMs ?? timeoutMs * (maxRetries + 1);
-  const deadline = Date.now() + budgetMs;
+  const totalMs = Math.min(grantTimeoutMs ?? timeoutMs * (maxRetries + 1), budgetMs);
+  const deadline = performance.now() + totalMs;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -319,7 +323,7 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
         const delay = baseDelayMs * 2 ** (attempt - 1);
         await new Promise(resolve => setTimeout(resolve, delay));
       }
-      const left = deadline - Date.now();
+      const left = deadline - performance.now();
       if (left <= 0) throw new Error('Token refresh ran out of time');
 
       const res = await proxyFetch(endpoint, {
@@ -334,7 +338,12 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
           refresh_token: refreshToken,
           client_id: DEFAULT_CLIENT_ID,
         }),
-        signal: AbortSignal.timeout(Math.min(attemptMs, left)),
+        signal: AbortSignal.timeout(Math.max(1, Math.floor(left))),
+        // A redirect is never followed: a second exchange would make every error
+        // after it ambiguous about the first, which already carried the token.
+        // The 3xx comes back as a failure below and is not retried. (Node's own
+        // http path, used through a proxy, never follows one.)
+        redirect: 'manual',
         routing,
       });
 

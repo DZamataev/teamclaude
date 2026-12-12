@@ -106,13 +106,25 @@ test('a fresh lock whose pid is dead is broken', async () => {
   });
 });
 
+/** Reject with `what` if `promise` has not settled within `ms`: a bound on a
+ * readiness wait, so a missing signal fails the test instead of hanging it. */
+function bounded(promise, ms, what) {
+  /** @type {ReturnType<typeof setTimeout>|undefined} */
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 test('a live lock held by another process delays the write until it is released', async () => {
-  // A budget far longer than the 100 ms the holder keeps the lock, and short
-  // enough that a failure costs seconds, not minutes.
+  // Event-driven throughout: the holder says when it has the lock, the writer
+  // is seen to reach the contention path (its exclusive create answered
+  // EEXIST), and only then is the holder told to let go. The budget is far
+  // longer than any of that, and short enough that a failure costs seconds.
   await withConfigDir(async ({ dir, cfg, path, lockPath }) => {
-    // The other writer: takes the lock exactly as we do, holds it until told
-    // to let go (a byte on stdin), and releases. Event-driven rather than
-    // timed, so what the test observes is ordering, not the scheduler.
+    const fs = (await import('node:fs')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
     const holder = spawn(process.execPath, ['-e', `
       const fs = require('node:fs');
       const fd = fs.openSync(process.argv[1], 'wx', 0o600);
@@ -121,33 +133,49 @@ test('a live lock held by another process delays the write until it is released'
       process.stdout.write('locked\\n');
       process.stdin.once('data', () => { fs.unlinkSync(process.argv[1]); process.exit(0); });
     `, lockPath], { stdio: ['pipe', 'pipe', 'inherit'] });
-    const exited = new Promise(resolve => holder.on('exit', resolve));
-    await new Promise((resolve, reject) => {
+    // Registered at spawn, so an early exit or a spawn error is seen at once.
+    const exited = new Promise((resolve) => { holder.on('exit', (code) => resolve(code)); });
+    const ready = new Promise((resolve, reject) => {
       holder.stdout.once('data', resolve);
       holder.once('error', reject);
+      holder.once('exit', (code) => reject(new Error(`holder exited (${code}) before taking the lock`)));
     });
-
+    const realLink = fs.linkSync;
+    /** @type {() => void} */
+    let onContention = () => {};
+    const contended = new Promise((resolve) => { onContention = () => resolve(undefined); });
     const { warnings, restore } = captureBypassWarnings();
     try {
+      await bounded(ready, 10_000, 'the holder to take the lock');
+      mock.method(fs, 'linkSync', (/** @type {any} */ src, /** @type {any} */ dst) => {
+        try {
+          return realLink(src, dst);
+        } catch (err) {
+          if (dst === lockPath && /** @type {any} */ (err).code === 'EEXIST') onContention();
+          throw err;
+        }
+      });
+      syncBuiltinESMExports();
       const write = cfg.saveConfig({ fresh: true });
-      // While the holder has the lock, the write has not happened: the file
-      // still carries what withConfigDir put there.
-      await new Promise(r => setTimeout(r, 100));
+      await bounded(contended, 10_000, 'the writer to meet the held lock');
+      // While the holder has the lock, the write has not happened.
       assert.deepEqual(await readJson(path), { proxy: { port: 1, apiKey: 'tc-test' }, upstreamProxy: false, accounts: [] }, 'the write waited for the holder');
       holder.stdin.write('go\n');
-      await write;
+      await bounded(write, 10_000, 'the write after the release');
+      assert.equal(await bounded(exited, 10_000, 'the holder to exit'), 0, 'the holder unlinked its own lock; nobody removed it from under it');
     } finally {
       restore();
-      // A failed assertion must not leave the holder (and its lock) behind.
-      if (holder.exitCode === null) holder.kill('SIGKILL');
+      mock.restoreAll();
+      syncBuiltinESMExports();
+      // Only a holder still running after a failure is killed; a successful
+      // one has already exited above.
+      if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
     }
     assert.deepEqual(warnings, [], 'the write went through on the release, not by giving up on the lock');
     assert.deepEqual(await readJson(path), { fresh: true });
-    assert.equal(await exited, 0, 'the holder unlinked its own lock; nobody removed it from under it');
     assert.deepEqual(await readdir(dir), ['teamclaude.json']);
   }, { lockWaitMs: 5_000 });
 });
-
 test('the lock is released after a success and after a throwing mutator', async () => {
   await withConfigDir(async ({ dir, cfg, path }) => {
     await cfg.atomicConfigUpdate(config => { config.ok = true; });

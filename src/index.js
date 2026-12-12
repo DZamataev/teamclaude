@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
-import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting, settleTokensForShutdown } from './account-manager.js';
+import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting, gracefulStop } from './account-manager.js';
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
 import { createProxyServer, NO_USAGE_STORE, reloadedHeaderFlags, resolveAccountPin, SESSION_ID_SHAPE } from './server.js';
 import { openUsageStore, startTicks, closeUsageStore } from './usage/db.js';
@@ -1290,15 +1290,6 @@ async function serverCommand() {
   async function shutdown() {
     if (shuttingDown) process.exit(0); // second ctrl-c: stop waiting, just go
     shuttingDown = true;
-    // One budget for everything below: the drain window (when configured) plus
-    // a barrier in which rotated refresh tokens reach the disk. Every wait is
-    // raced against what is left of it, so nothing here can hold the process.
-    const drainSeconds = resolveDrainTimeoutSeconds(config);
-    const deadline = Date.now() + ((drainSeconds ?? 0) + SHUTDOWN_TOKEN_BARRIER_SECONDS) * 1000;
-    const remaining = () => Math.max(0, deadline - Date.now());
-    const within = (/** @type {Promise<unknown>} */ work, ms = remaining()) => Promise.race([
-      work, new Promise(resolve => { setTimeout(resolve, ms).unref?.(); }),
-    ]);
     try { tui?.stop(); } catch { /* terminal already restored */ }
     stopTitle();
     if (!tui) console.log('\n[TeamClaude] Shutting down...');
@@ -1309,39 +1300,32 @@ async function serverCommand() {
     eventLoopMonitor.stop();
     if (quotaSaveInterval) clearInterval(quotaSaveInterval);
     if (quotaSeriesInterval) clearInterval(quotaSeriesInterval);
-    await within(persistQuotaState());
-    await tokenWriter.flush(Math.min(5_000, remaining()));
-    // Admissions close first, always: nothing new can start a refresh while
-    // the token barrier below waits for the ones already running. Opt-in
-    // (proxy.drainTimeoutSeconds): the requests in flight finish, inside the
-    // window. Without it they are cut, as they always were. Relays that are not
-    // counted (see drain.js) are cut when the process exits.
-    drain.start();
-    server.close();
-    server.closeIdleConnections?.();
-    if (drainSeconds !== null) {
-      console.log(`[TeamClaude] Draining: refusing new requests, waiting up to ${drainSeconds}s for ${drain.status().inFlight} in-flight request(s); signal again to stop waiting`);
-    } else {
-      server.closeAllConnections?.();
-    }
-    const { idle } = await settleTokensForShutdown({
-      accountManager, writer: tokenWriter, deadline,
-      drainMs: drainSeconds === null ? null : drainSeconds * 1000,
+    // Order and budget: gracefulStop. Admissions close before anything is
+    // awaited. Opt-in (proxy.drainTimeoutSeconds): the requests in flight
+    // finish, inside the window; without it they are cut, as they always were.
+    // Relays that are not counted (see drain.js) are cut when the process exits.
+    const drainSeconds = resolveDrainTimeoutSeconds(config);
+    const { idle, unsaved } = await gracefulStop({
+      drainSeconds,
+      barrierSeconds: SHUTDOWN_TOKEN_BARRIER_SECONDS,
+      closeAdmissions: () => {
+        drain.start();
+        server.close();
+        server.closeIdleConnections?.();
+        if (drainSeconds !== null) console.log(`[TeamClaude] Draining: refusing new requests, waiting up to ${drainSeconds}s for ${drain.status().inFlight} in-flight request(s); signal again to stop waiting`);
+      },
+      cutConnections: () => { server.closeAllConnections?.(); },
+      persistQuota: () => persistQuotaState(),
+      // The local oxinfer instance goes with the server that started it, once
+      // the requests it was serving have finished.
+      stopServices: () => localAI.stop().catch(() => {}),
+      closeStores: () => closeUsageStore(usageStore),
       waitForIdle: (ms) => drain.waitForIdle(ms),
+      accountManager,
+      writer: tokenWriter,
     });
     if (idle === false) console.log(`[TeamClaude] Drain deadline reached with ${drain.status().inFlight} request(s) still in flight; exiting`);
-    // The requests that finished while draining moved quota and usage
-    // counters after the save above, and the periodic save is already off.
-    // These two get at least a second even when the barrier spent the budget:
-    // a hung grant must not cost the quota counters or leave a .tmp behind.
-    await within(persistQuotaState(), Math.max(1_000, remaining()));
-    // The local oxinfer instance goes with the server that started it, once
-    // the requests it was serving have finished.
-    await within(localAI.stop().catch(() => {}), Math.max(1_000, remaining()));
-    closeUsageStore(usageStore);
-    // A last attempt after the async cleanup above, which a pending write may
-    // have overlapped; then whatever is still unsaved is named.
-    for (const account of await tokenWriter.flush(Math.min(5_000, Math.max(1_000, remaining())))) {
+    for (const account of unsaved) {
       console.error(`[TeamClaude] The refreshed token of "${safeLine(/** @type {any} */ (account).name, 64)}" could not be saved before exit; the account may need: teamclaude login`);
     }
     process.exit(0);

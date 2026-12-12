@@ -4,7 +4,7 @@ import http from 'node:http';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AccountManager, settleTokensForShutdown } from '../src/account-manager.js';
+import { AccountManager, settleTokensForShutdown, gracefulStop } from '../src/account-manager.js';
 
 // The token part of a graceful stop (R1.6): after admissions close, the drain
 // (when configured) and then a barrier in which grants still running finish and
@@ -23,6 +23,12 @@ function fakeClock() {
       return new Promise((resolve) => { timers.push({ at: now + Math.max(0, ms), resolve: () => resolve(undefined) }); });
     },
     /** Run `work` to completion, advancing to the next timer whenever it is idle.
+     *
+     * The milestone the clock advances on: the code under test runs on promise
+     * jobs and these fake timers only (no I/O, no real timers), and Node drains
+     * every promise job before it runs a setImmediate callback. So once one
+     * setImmediate has run after a step, nothing can happen until the next fake
+     * timer fires; that is when the clock moves, not after a guessed count.
      * @template T @param {Promise<T>} work @returns {Promise<T>} */
     async run(work) {
       let done = false;
@@ -30,7 +36,7 @@ function fakeClock() {
       let value;
       work.then((v) => { done = true; value = v; });
       for (let guard = 0; guard < 10_000; guard++) {
-        for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
         if (done) return /** @type {T} */ (value);
         timers.sort((a, b) => a.at - b.at);
         const next = timers.shift();
@@ -66,7 +72,7 @@ test('a grant that never answers ends at the budget and is reported', async () =
   const result = await clock.run(settleTokensForShutdown({ accountManager: m, writer: idleWriter, deadline: 30_000, now: clock.now, sleep: clock.sleep, log: (l) => log.push(l) }));
   assert.equal(clock.now(), 30_000, 'held exactly to the budget');
   assert.deepEqual(result.granting.map(a => a.name), ['a']);
-  assert.deepEqual(log, ['[TeamClaude] ERROR: the token renewal for "a" was still in flight when the shutdown budget ran out; the rotation may be lost. If the account cannot renew after the restart, run: teamclaude login']);
+  assert.deepEqual(log, ['[TeamClaude] ERROR: the token renewal for "a" (its grant or its save) was still in progress when the shutdown budget ran out; its rotation may be lost. If the account cannot renew after the restart, run: teamclaude login']);
 });
 
 test('a write that keeps failing gets one flush per loop and is reported', async () => {
@@ -129,7 +135,7 @@ for (const [grantMs, finishes] of [[40_000, true], [70_000, false]]) {
       accountManager: m, writer: idleWriter, deadline: 50_000, drainMs: 20_000, waitForIdle, now: clock.now, sleep: clock.sleep, log: (l) => log.push(l),
     }));
     assert.equal(result.idle, false);
-    assert.equal(log.filter(l => /^\[TeamClaude\] ERROR: the token renewal for "a" was still in flight/.test(l)).length, finishes ? 0 : 1, log.join('\n'));
+    assert.equal(log.filter(l => /^\[TeamClaude\] ERROR: the token renewal for "a" \(its grant or its save\) was still in progress/.test(l)).length, finishes ? 0 : 1, log.join('\n'));
     if (finishes) {
       assert.deepEqual(result.granting, []);
       assert.equal(m.accounts[0].refreshToken, 'rt-new');
@@ -157,8 +163,18 @@ for (const [grantMs, finishes] of [[40_000, true], [70_000, false]]) {
 
 const REFRESH_TIMEOUT_MS = 4321; // a value no other timer in these tests uses
 
+/** Reject with `what` if `promise` has not settled within `ms` (a bound, not a schedule). */
+function bounded(promise, ms, what) {
+  /** @type {ReturnType<typeof setTimeout>|undefined} */
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 /** A token endpoint that holds every grant until released, and refuses a reused refresh token. */
-async function tokenEndpoint(t) {
+async function tokenEndpoint(t, { script = /** @type {string[]} */ ([]), redirectTo = '' } = {}) {
   /** @type {string[]} */
   const seen = [];
   /** @type {(() => void)[]} */
@@ -172,6 +188,20 @@ async function tokenEndpoint(t) {
     req.on('end', () => {
       const token = JSON.parse(body).refresh_token;
       seen.push(token);
+      // A scripted answer for this request, by its position: a redirect or a 504.
+      const scripted = script[seen.length - 1];
+      if (scripted === 'redirect') {
+        res.writeHead(307, { location: redirectTo });
+        res.end();
+        onRequest?.();
+        return;
+      }
+      if (scripted === '504') {
+        res.writeHead(504, { 'content-type': 'text/plain' });
+        res.end('gateway timeout');
+        onRequest?.();
+        return;
+      }
       const answer = () => {
         if (retired.has(token)) {
           res.writeHead(400, { 'content-type': 'application/json' });
@@ -189,12 +219,16 @@ async function tokenEndpoint(t) {
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', () => r(undefined)));
-  t.after(() => { server.closeAllConnections(); server.close(); });
+  // Whatever happens in the test, nothing is left held and the server closes.
+  t.after(() => { for (const answer of held.splice(0)) answer(); server.closeAllConnections(); server.close(); });
   return {
     url: `http://127.0.0.1:${/** @type {any} */ (server.address()).port}/v1/oauth/token`,
     seen,
-    /** Resolves once a grant is being held. */
-    async holding() { while (!held.length) await new Promise((r) => { onRequest = () => r(undefined); }); },
+    /** Resolves once a grant is being held; bounded, so a grant never sent fails the test. */
+    holding() {
+      const arrived = (async () => { while (!held.length) await new Promise((r) => { onRequest = () => r(undefined); }); })();
+      return bounded(arrived, 10_000, 'the grant to reach the token endpoint');
+    },
     release() { for (const answer of held.splice(0)) answer(); },
   };
 }
@@ -230,6 +264,12 @@ async function persistedAccount(t, endpointUrl) {
   });
   const row = { id: 'a-id', name: 'a', type: 'oauth', accessToken: 'at-old', refreshToken: 'rt-old', expiresAt: Date.now() - 1000 };
   await writeFile(path, JSON.stringify({ proxy: { port: 1, apiKey: 'k' }, upstreamProxy: false, accounts: [row] }));
+  // Loopback egress, whatever proxy the environment names: the grant goes
+  // straight to the fake endpoint.
+  const { getUpstreamProxy, setUpstreamProxy } = await import('../src/upstream-proxy.js');
+  const prevProxy = getUpstreamProxy();
+  setUpstreamProxy(null);
+  t.after(() => setUpstreamProxy(prevProxy));
   const { refreshAccessToken } = await import('../src/oauth.js');
   const { createTokenPersistence } = await import('../src/account-pairing.js');
   const config = { accounts: [{ ...row }] };
@@ -259,8 +299,8 @@ test('a grant answered after REFRESH_TIMEOUT_MS is waited for, not aborted and r
     await endpoint.holding();
     clock.elapse(REFRESH_TIMEOUT_MS); // one attempt's worth of time passes
     endpoint.release();
-    await renewal;
-    await persistence.writer.idle();
+    await bounded(renewal, 10_000, 'the renewal');
+    await bounded(persistence.writer.idle(), 10_000, 'the save to settle');
   });
   assert.deepEqual(endpoint.seen, ['rt-old'], 'sent once: never resent after the timeout');
   assert.equal(am.accounts[0].refreshToken, 'rt-granted');
@@ -278,12 +318,12 @@ test('a grant in flight past the drain is waited for by the barrier, persisted, 
     await endpoint.holding();
     // The drain window ends with the request still in flight; the barrier then waits.
     const settling = settleTokensForShutdown({
-      accountManager: am, writer: persistence.writer, deadline: Date.now() + 600_000,
+      accountManager: am, writer: persistence.writer, deadline: Date.now() + 60_000,
       drainMs: 20_000, waitForIdle: async () => false, log: (l) => log.push(l),
     });
     clock.elapse(REFRESH_TIMEOUT_MS * 2); // drain 20 s and more pass: the grant is still out
     endpoint.release();
-    return settling;
+    return bounded(settling, 10_000, 'the barrier');
   });
   assert.equal(result.idle, false);
   assert.deepEqual(result.granting, []);
@@ -316,10 +356,129 @@ test('a client that goes away mid-grant does not cancel it: the grant completes 
     assert.equal(await request, 'aborted');
     clock.elapse(REFRESH_TIMEOUT_MS);
     endpoint.release();
-    await Promise.allSettled(am.pendingRefreshes());
-    await persistence.writer.idle();
+    await bounded(Promise.allSettled(am.pendingRefreshes()), 10_000, 'the grant to finish');
+    await bounded(persistence.writer.idle(), 10_000, 'the save to settle');
   });
   assert.deepEqual(endpoint.seen, ['rt-old']);
   assert.equal(am.accounts[0].refreshToken, 'rt-granted');
   assert.equal((await read()).refreshToken, 'rt-granted');
 });
+
+// GR-2: the grant never follows a redirect. A second exchange would make any
+// error after it ambiguous about the first, which already carried the token.
+test('a redirect on the grant is a failure: one POST, not followed, not retried', async (t) => {
+  const net = await import('node:net');
+  const closed = await new Promise((resolve) => { const srv = net.createServer(); srv.listen(0, '127.0.0.1', () => { const port = /** @type {any} */ (srv.address()).port; srv.close(() => resolve(port)); }); });
+  const endpoint = await tokenEndpoint(t, { script: ['redirect'], redirectTo: `http://127.0.0.1:${closed}/v1/oauth/token` });
+  const { refreshAccessToken } = await import('../src/oauth.js');
+  const { getUpstreamProxy, setUpstreamProxy } = await import('../src/upstream-proxy.js');
+  const prevProxy = getUpstreamProxy();
+  setUpstreamProxy(null);
+  t.after(() => setUpstreamProxy(prevProxy));
+  await assert.rejects(
+    bounded(refreshAccessToken('rt-old', endpoint.url), 10_000, 'the refresh'),
+    (/** @type {any} */ err) => err.status === 307,
+  );
+  assert.deepEqual(endpoint.seen, ['rt-old'], 'one POST: the redirect was neither followed nor retried');
+});
+
+// GR-3: one budget for the whole call. A 5xx is still retried, but every
+// attempt and backoff share three REFRESH_TIMEOUT_MS (here `grantTimeoutMs`),
+// so two 5xx answers followed by a slow third cannot stretch the call.
+test('504, 504, then a slow answer: every attempt gets only what is left of one total budget', async (t) => {
+  const endpoint = await tokenEndpoint(t, { script: ['504', '504'] });
+  /** @type {number[]} */
+  const asked = [];
+  /** @type {AbortController[]} */
+  const controllers = [];
+  t.mock.method(AbortSignal, 'timeout', (/** @type {number} */ ms) => {
+    const controller = new AbortController();
+    asked.push(ms);
+    controllers.push(controller);
+    return controller.signal;
+  });
+  const { refreshAccessToken } = await import('../src/oauth.js');
+  const { getUpstreamProxy, setUpstreamProxy } = await import('../src/upstream-proxy.js');
+  const prevProxy = getUpstreamProxy();
+  setUpstreamProxy(null);
+  t.after(() => setUpstreamProxy(prevProxy));
+  const total = 10_000;
+  const refresh = refreshAccessToken('rt-old', endpoint.url, null, { grantTimeoutMs: total });
+  refresh.catch(() => {});
+  // The third attempt is held: the first two answered 504.
+  await endpoint.holding();
+  assert.deepEqual(endpoint.seen, ['rt-old', 'rt-old', 'rt-old']);
+  assert.equal(asked.length, 3);
+  assert.ok(asked[0] <= total, `first attempt: ${asked[0]}`);
+  // The backoff (0.5 s, then 1 s) was spent out of the same budget.
+  assert.ok(asked[1] <= total - 500, `second attempt: ${asked[1]}`);
+  assert.ok(asked[2] <= total - 1_500, `third attempt: ${asked[2]}`);
+  // The budget runs out on the third: the call ends, it does not start over.
+  for (const c of controllers) c.abort(Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }));
+  await assert.rejects(bounded(refresh, 10_000, 'the refresh'), (/** @type {any} */ err) => err.name === 'TimeoutError');
+  assert.equal(endpoint.seen.length, 3, 'no attempt after the budget');
+});
+
+// GR-1 (ruled inherent), pinned: when a sent grant's attempt times out, the
+// outcome is unknown; the token is kept, and the next renewal sends it again.
+// If the endpoint had rotated it, that renewal is refused, and the account
+// needs a sign-in: the documented remedy.
+test('after an attempt timeout, the next renewal resends the token; a rotation the first one made sends the account to re-login', async (t) => {
+  const endpoint = await tokenEndpoint(t);
+  const clock = controllableTimeouts(t);
+  const { am } = await persistedAccount(t, endpoint.url);
+  await quietly(async () => {
+    const quiet = console.error;
+    console.error = () => {};
+    try {
+      const first = am.ensureTokenFresh(0);
+      await endpoint.holding();
+      clock.elapse(Number.MAX_SAFE_INTEGER); // the whole attempt budget passes
+      await bounded(first, 10_000, 'the first renewal');
+      assert.equal(am.accounts[0].refreshToken, 'rt-old', 'the old token is kept');
+      assert.equal(am.accounts[0].status, 'active', 'an uncertain failure is not a rejection');
+      endpoint.release(); // the endpoint had in fact rotated it
+      await bounded(am.ensureTokenFresh(0), 10_000, 'the next renewal');
+    } finally {
+      console.error = quiet;
+    }
+  });
+  assert.deepEqual(endpoint.seen, ['rt-old', 'rt-old'], 'the next renewal sent the same token again');
+  assert.equal(am.accounts[0].status, 'error');
+  assert.equal(am.accounts[0].errorReason?.code, 'refresh_rejected');
+});
+
+// GR-5: a graceful stop closes admissions before it awaits anything, so a
+// reverse proxy in front cannot hand the process new work while the saves run;
+// and a quota save that hangs costs that step at most 5 s of the budget.
+for (const hangs of [false, true]) {
+  test(`a graceful stop closes admissions before it awaits the quota save${hangs ? ', and a hung save costs at most 5 s' : ''}`, async () => {
+    const clock = fakeClock();
+    const m = manager(clock, 0);
+    /** @type {string[]} */
+    const order = [];
+    /** @type {(v?: unknown) => void} */
+    let releaseQuota = () => {};
+    let quotaCalls = 0;
+    const stop = gracefulStop({
+      drainSeconds: null,
+      closeAdmissions: () => { order.push('close admissions'); },
+      cutConnections: () => { order.push('cut connections'); },
+      persistQuota: () => {
+        quotaCalls += 1;
+        order.push(`quota save ${quotaCalls}`);
+        return quotaCalls === 1 ? new Promise((resolve) => { releaseQuota = resolve; }) : Promise.resolve();
+      },
+      stopServices: async () => { order.push('stop services'); },
+      closeStores: () => { order.push('close stores'); },
+      waitForIdle: async () => true,
+      accountManager: m, writer: idleWriter, now: clock.now, sleep: clock.sleep, log: () => {},
+    });
+    // Nothing has been awaited yet, and admissions are already closed.
+    assert.deepEqual(order, ['close admissions', 'quota save 1']);
+    if (!hangs) releaseQuota();
+    await clock.run(stop);
+    assert.deepEqual(order, ['close admissions', 'quota save 1', 'cut connections', 'quota save 2', 'stop services', 'close stores']);
+    if (hangs) assert.equal(clock.now(), 5_000, 'the hung save was given 5 s, then the stop went on');
+  });
+}

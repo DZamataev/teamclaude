@@ -308,7 +308,7 @@ test('after a committed rotation, a restart from the file clears a stale rejecti
   m.setTokenPersister((account, tokens, info) => writer.writeAndReport(account, (p) => pendingRotation(p, rotationBaseline(row, info.sent), tokens)));
   await logged(() => m.ensureTokenFresh(0));
   // However slow the disk, the save has landed before the "restart" reads it.
-  await writer.idle();
+  await bounded(writer.idle(), 10_000, 'the save to settle');
 
   // Restart: the account is built from the file, and the state is restored onto it.
   const after = new AccountManager((await cfg.loadConfig()).accounts, 0.98);
@@ -443,7 +443,18 @@ async function configFile(t, accounts) {
 /** Wait on the writer's own signal until nothing is pending, including a write
  * that settling one save started (an adoption writes the adopted row back). */
 async function writerSettled(/** @type {any} */ writer) {
-  while (writer.pendingKeys().length > 0) await writer.idle();
+  const settled = (async () => { while (writer.pendingKeys().length > 0) await writer.idle(); })();
+  await bounded(settled, 10_000, 'the writer to settle');
+}
+
+/** Reject with `what` if `promise` has not settled within `ms` (a bound, not a schedule). */
+function bounded(/** @type {Promise<any>} */ promise, /** @type {number} */ ms, /** @type {string} */ what) {
+  /** @type {ReturnType<typeof setTimeout>|undefined} */
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms); }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 /** A retry sleep the test releases: `parked()` resolves with the release of the
@@ -456,9 +467,12 @@ function retryGate() {
   return {
     sleep: () => new Promise((resolve) => { parked.push(() => resolve(undefined)); notify?.(); notify = null; }),
     async parked() {
-      while (!parked.length) await new Promise((resolve) => { notify = () => resolve(undefined); });
+      const next = (async () => { while (!parked.length) await new Promise((resolve) => { notify = () => resolve(undefined); }); })();
+      await bounded(next, 10_000, 'the writer to park a retry');
       return /** @type {() => void} */ (parked.shift());
     },
+    /** Cleanup: let every parked retry go, so nothing is left waiting. */
+    releaseAll() { for (const release of parked.splice(0)) release(); },
   };
 }
 
@@ -525,6 +539,7 @@ test('no disk row for an account still in the fleet: published pending, said onc
   /** @type {string[]} */
   const errors = [];
   const gate = retryGate();
+  t.after(() => gate.releaseAll());
   const { am, persistence } = await persistenceFor([OLD_ROW], {
     log: (line) => errors.push(line),
     writerOptions: { log: () => {}, sleep: gate.sleep },
@@ -586,6 +601,7 @@ async function latePersistence(t, { publishWaitMs }) {
   const config = { accounts: [{ ...OLD_ROW }] };
   const am = new AccountManager(config.accounts, 0.98, { refreshFn: async () => ({ ...NEW }), tokenPublishWaitMs: publishWaitMs });
   const gate = retryGate();
+  t.after(() => gate.releaseAll());
   const state = { reloads: 0 };
   const persistence = createTokenPersistence({
     accountManager: am, config, log: () => {}, reload: async () => { state.reloads += 1; },
@@ -627,7 +643,7 @@ test('a save queued behind the config lock past the publish wait that finds a si
   const lines = await logged(async () => {
     release();
     // The manager's reaction to `final` (the adoption) was registered first.
-    await marker.final;
+    await bounded(marker.final, 10_000, 'the save to settle');
     await writerSettled(persistence.writer);
   });
   assert.equal(am.accounts[0].refreshToken, 'rt-signin');
@@ -659,7 +675,7 @@ test('a save retried after a failed first attempt that finds a sign-in hands the
   await writeFile(file.path, configWith([SIGNED_IN]));
   await logged(async () => {
     (await gate.parked())();
-    await marker.final;
+    await bounded(marker.final, 10_000, 'the save to settle');
     await writerSettled(persistence.writer);
   });
   assert.equal(am.accounts[0].refreshToken, 'rt-signin');
@@ -679,7 +695,7 @@ test('a late superseded save leaves memory alone once the account has moved on',
   am.updateAccountTokens(0, { accessToken: 'at-store', refreshToken: 'rt-store', expiresAt: Date.now() + 3_600_000 });
   const lines = await logged(async () => {
     release();
-    await marker.final;
+    await bounded(marker.final, 10_000, 'the save to settle');
     await writerSettled(persistence.writer);
   });
   assert.equal(am.accounts[0].refreshToken, 'rt-store', 'memory keeps what it moved on to');

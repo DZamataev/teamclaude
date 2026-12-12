@@ -8943,10 +8943,70 @@ export async function settleTokensForShutdown({
     if (!granting) await sleep(Math.min(pauseMs, remaining()));
   }
   const granting = accountManager.refreshingAccounts();
-  // A grant still out when the budget ends may already have rotated the token
-  // upstream: its answer dies with the process, and the file keeps the old one.
+  // A renewal still in progress when the budget ends (a grant out, or its save
+  // not yet landed) may already have rotated the token upstream: its answer dies
+  // with the process, and the file keeps the old one.
   for (const account of granting) {
-    log(`[TeamClaude] ERROR: the token renewal for "${safeLine(account.name, 64)}" was still in flight when the shutdown budget ran out; the rotation may be lost. If the account cannot renew after the restart, run: teamclaude login`);
+    log(`[TeamClaude] ERROR: the token renewal for "${safeLine(account.name, 64)}" (its grant or its save) was still in progress when the shutdown budget ran out; its rotation may be lost. If the account cannot renew after the restart, run: teamclaude login`);
   }
   return { idle, unsaved: writer.pendingKeys(), granting };
+}
+
+/**
+ * A graceful stop's order and budget (R1.6), for the server's shutdown to run
+ * with its own steps:
+ *   1. close admissions, before anything is awaited, so a reverse proxy in
+ *      front cannot hand this process new work while the saves below run;
+ *   2. save quota state (at most 5 s) and give pending token writes one try;
+ *   3. without a drain, cut the connections still open (as before: after the
+ *      quota save, so the requests it records are the ones that ran);
+ *   4. the drain and the token barrier (settleTokensForShutdown);
+ *   5. the closing quota save and local services, at least 1 s each even when
+ *      the budget is spent, then the stores, and a last flush.
+ * One deadline for all of it, drain + `barrierSeconds`, on a monotonic clock:
+ * a wall-clock step cannot stretch it. Returns the barrier's result with
+ * what is still unsaved after the last flush.
+ * @template K
+ * @param {{
+ *   drainSeconds: number|null,
+ *   barrierSeconds?: number,
+ *   closeAdmissions: () => void,
+ *   cutConnections: () => void,
+ *   persistQuota: () => Promise<unknown>,
+ *   stopServices: () => Promise<unknown>,
+ *   closeStores: () => void,
+ *   waitForIdle: (ms: number) => Promise<boolean>,
+ *   accountManager: { closeRefreshes(): void, pendingRefreshes(): Promise<unknown>[], refreshingAccounts(): Record<string, any>[] },
+ *   writer: { flush(capMs: number): Promise<K[]>, pendingKeys(): K[] },
+ *   now?: () => number,
+ *   sleep?: (ms: number) => Promise<unknown>,
+ *   log?: (line: string) => void,
+ * }} steps
+ * @returns {Promise<{ idle: boolean|null, unsaved: K[], granting: Record<string, any>[] }>}
+ */
+export async function gracefulStop({
+  drainSeconds, barrierSeconds = 30, closeAdmissions, cutConnections, persistQuota, stopServices, closeStores,
+  waitForIdle, accountManager, writer,
+  now = () => performance.now(),
+  sleep = ms => new Promise(resolve => { setTimeout(resolve, ms).unref?.(); }),
+  log = line => console.error(line),
+}) {
+  const deadline = now() + ((drainSeconds ?? 0) + barrierSeconds) * 1000;
+  const remaining = () => Math.max(0, deadline - now());
+  /** @param {Promise<unknown>} work @param {number} ms */
+  const within = (work, ms) => Promise.race([work, sleep(ms)]);
+  closeAdmissions();
+  await within(persistQuota(), Math.min(5_000, remaining()));
+  await writer.flush(Math.min(5_000, remaining()));
+  if (drainSeconds === null) cutConnections();
+  const result = await settleTokensForShutdown({
+    accountManager, writer, deadline, now, sleep, log,
+    drainMs: drainSeconds === null ? null : drainSeconds * 1000,
+    waitForIdle,
+  });
+  await within(persistQuota(), Math.max(1_000, remaining()));
+  await within(stopServices(), Math.max(1_000, remaining()));
+  closeStores();
+  const unsaved = await writer.flush(Math.min(5_000, Math.max(1_000, remaining())));
+  return { ...result, unsaved };
 }
