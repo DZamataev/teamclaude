@@ -981,13 +981,13 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // are read live further down the pipeline.
       // A CLIProxyAPI client sends its management key as X-Management-Key or as
       // a bearer (see cliproxy-api.js). The bearer is accepted on every path
-      // (authorizeBaseUrlClient). On that API's paths, with no x-api-key, an
-      // explicit X-Management-Key is the key presented, ahead of any bearer,
-      // as presentedManagementKey orders them; those paths are answered here
-      // and never forwarded, so the bearer left in place goes nowhere.
+      // (authorizeBaseUrlClient). On that API's paths, with no x-api-key and an
+      // X-Management-Key header present (even empty), the key presented is
+      // presentedManagementKey's, as upstream reads it; those paths are answered
+      // here and never forwarded, so the bearer left in place goes nowhere.
       const cliproxyPath = isCliproxyPath(classificationPath(req.url));
       const isLocal = loopbackExempt(req.headers, req.socket.remoteAddress, config.proxy);
-      const auth = cliproxyPath && req.headers['x-api-key'] === undefined && req.headers['x-management-key']
+      const auth = cliproxyPath && req.headers['x-api-key'] === undefined && req.headers['x-management-key'] !== undefined
         ? resolveClientAuth(config.proxy, presentedManagementKey(req.headers))
         : authorizeBaseUrlClient(req, config.proxy);
       if (!auth.ok && !isLocal) {

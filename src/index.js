@@ -2751,8 +2751,11 @@ async function notifyClientMutation(config, apiKey) {
     // (the default) still takes it from this machine as the operator's.
     await notifyRunningServer(config, { strict: true, apiKey: apiKey ?? '' });
   } catch (/** @type {any} */ err) {
-    const why = apiKey === null
-      ? 'no configured key may reach the control plane (proxy.apiKey is unset or itself a client key scoped to inference, and every client key is scoped to inference), and the server refused a keyless reload. Restart the server, or add a full-scope key'
+    // Only an authentication or authorization answer is about the missing key;
+    // a 5xx, a timeout or a dropped connection is reported as what it is.
+    const refused = err?.status === 401 || err?.status === 403;
+    const why = apiKey === null && refused
+      ? `the server refused a keyless reload (${err.message}): no configured key may reach the control plane (proxy.apiKey is unset or itself a client key scoped to inference, and every client key is scoped to inference). Restart the server, or add a full-scope key`
       : err.message;
     console.error(`Client configuration was saved, but the running server was not reloaded: ${why}`);
     process.exit(1);
@@ -4608,7 +4611,7 @@ async function notifyRunningServer(config, { strict = false, apiKey = config?.pr
       console.log(`Reloaded running server${parts.length ? ` (${parts.join(', ')})` : ''}.`);
     } else if (strict) {
       const data = await res.json().catch(() => ({}));
-      throw new Error(typeof data.error === 'string' ? data.error : `HTTP ${res.status}`);
+      throw Object.assign(new Error(typeof data.error === 'string' ? data.error : `HTTP ${res.status}`), { status: res.status });
     }
   } catch (/** @type {any} */ err) {
     if (err?.cause?.code === 'ECONNREFUSED') return; // no server running

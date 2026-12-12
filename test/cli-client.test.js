@@ -306,6 +306,26 @@ for (const [label, apiKey, clientKeys] of [
   });
 }
 
+// Only a 401/403 is about the missing key; a server error is reported as itself.
+test('a failed keyless reload that is not a refusal is not blamed on the key', async t => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(500, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'reload crashed' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const configPath = await writeConfig({
+    port: server.address().port,
+    apiKey: null,
+    clientKeys: [{ name: 'agent', key: 'agent-key', scope: 'inference' }],
+  });
+
+  const res = await runCli(configPath, ['client', 'add', 'new-client']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /not reloaded: reload crashed/);
+  assert.doesNotMatch(res.stderr, /control plane/);
+});
+
 test('client add says so plainly when no configured key may reload the server', async t => {
   let seenKey = null;
   const server = http.createServer((req, res) => {
@@ -324,7 +344,7 @@ test('client add says so plainly when no configured key may reload the server', 
   const res = await runCli(configPath, ['client', 'add', 'new-client']);
   assert.equal(res.code, 1);
   assert.equal(seenKey, '', 'no inference key is presented to the control plane');
-  assert.match(res.stderr, /saved, but the running server was not reloaded: no configured key may reach the control plane/);
+  assert.match(res.stderr, /saved, but the running server was not reloaded: the server refused a keyless reload \(Invalid proxy API key\): no configured key may reach the control plane/);
   assert.equal((await readProxy(configPath)).clientKeys.length, 2, 'the mutation itself landed');
 });
 

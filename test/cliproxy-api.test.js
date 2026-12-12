@@ -98,6 +98,11 @@ test('the management key is checked against the proxy keys, and only on this API
     // An explicit X-Management-Key is the key presented, ahead of a bearer.
     assert.equal((await authFiles(port, { 'X-Management-Key': 'tc-wrong', ...bearer() })).status, 401, 'wrong X-Management-Key, right bearer');
     assert.equal((await authFiles(port, { 'X-Management-Key': PROXY_KEY, ...bearer('tc-wrong') })).status, 200, 'right X-Management-Key, wrong bearer');
+    // A present but empty X-Management-Key is read through presentedManagementKey
+    // as upstream reads it: the empty value presents nothing, so the bearer is
+    // the key (v1.1.34 answers these two the same way).
+    assert.equal((await authFiles(port, { 'X-Management-Key': '', ...bearer() })).status, 200, 'empty X-Management-Key, right bearer');
+    assert.equal((await authFiles(port, { 'X-Management-Key': '', ...bearer('tc-wrong') })).status, 401, 'empty X-Management-Key, wrong bearer');
 
     // X-Management-Key is this API's header alone; elsewhere it is no key.
     const status = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, { headers: { 'X-Management-Key': PROXY_KEY } });
