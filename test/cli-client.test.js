@@ -190,6 +190,50 @@ test('client remove still revokes a key no one else holds', async () => {
   assert.deepEqual((await readProxy(configPath)).clientKeys, [{ name: 'desktop', key: 'desktop-only' }]);
 });
 
+// Entries carry upstream's per-key fields (scope, weeklyUsd, and whatever
+// comes next); a mutation of one client must leave every other entry whole.
+test('client add and remove keep the other entries\' scope and weeklyUsd', async () => {
+  const scoped = { name: 'agent', key: 'agent-key', scope: 'inference', weeklyUsd: 25 };
+  const capped = { name: 'ci', key: 'ci-key', weeklyUsd: 5, note: 'kept verbatim' };
+  const configPath = await writeConfig({ clientKeys: [scoped, capped, { name: 'old', key: 'old-key' }] });
+
+  const added = await runCli(configPath, ['client', 'add', 'mbp']);
+  assert.equal(added.code, 0, added.stderr);
+  const afterAdd = (await readProxy(configPath)).clientKeys;
+  assert.deepEqual(afterAdd.slice(0, 3), [scoped, capped, { name: 'old', key: 'old-key' }]);
+  assert.equal(afterAdd[3].name, 'mbp');
+
+  const removed = await runCli(configPath, ['client', 'remove', 'old']);
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.deepEqual((await readProxy(configPath)).clientKeys, [scoped, capped, afterAdd[3]]);
+});
+
+// An inference-scoped key is refused every /teamclaude/* route, reload
+// included, so without a shared key the reload must present a full-scope one.
+test('client add reloads with a full-scope client key, never an inference-scoped one', async t => {
+  let seenKey = null;
+  const server = http.createServer((req, res) => {
+    seenKey = req.headers['x-api-key'];
+    res.writeHead(seenKey === 'full-key' ? 200 : 403, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const configPath = await writeConfig({
+    port: server.address().port,
+    apiKey: null,
+    clientKeys: [
+      { name: 'agent', key: 'agent-key', scope: 'inference' },
+      { name: 'typo', key: 'typo-key', scope: 'ful' },
+      { name: 'ops', key: 'full-key', scope: 'full' },
+    ],
+  });
+
+  const res = await runCli(configPath, ['client', 'add', 'new-client']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(seenKey, 'full-key');
+});
+
 test('client add reloads a running server with the shared proxy key', async t => {
   let seen = null;
   const server = http.createServer((req, res) => {

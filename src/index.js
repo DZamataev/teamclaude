@@ -2587,11 +2587,12 @@ async function clientCommand() {
     if (!name) clientUsageError('Expected a valid client name without control characters.');
     let key;
     let config;
-    let reloadKey;
+    let reloadKey = '';
     try {
-      config = await atomicConfigUpdate(disk => {
+      config = await atomicConfigUpdate((/** @type {any} */ disk) => {
         disk.proxy ||= {};
         reloadKey = reloadCredential(disk);
+        /** @type {any[]} */
         const entries = Array.isArray(disk.proxy.clientKeys) ? disk.proxy.clientKeys : [];
         if (entries.some(entry => normalizeClientName(entry?.name) === name)) {
           throw clientCommandError(`Client "${name}" already exists.`);
@@ -2601,7 +2602,7 @@ async function clientCommand() {
         while (existingKeys.has(key) || key === disk.proxy.apiKey);
         disk.proxy.clientKeys = [...entries, { name, key }];
       });
-    } catch (err) {
+    } catch (/** @type {any} */ err) {
       if (err?.clientCommand) clientUsageError(err.message);
       throw err;
     }
@@ -2617,10 +2618,11 @@ async function clientCommand() {
     if (!name) clientUsageError('Expected a non-empty client name.');
     let removed = 0;
     let config;
-    let reloadKey;
+    let reloadKey = '';
     try {
-      config = await atomicConfigUpdate(disk => {
+      config = await atomicConfigUpdate((/** @type {any} */ disk) => {
         reloadKey = reloadCredential(disk);
+        /** @type {any[]} */
         const entries = Array.isArray(disk.proxy?.clientKeys) ? disk.proxy.clientKeys : [];
         const matches = entries.filter(entry => configuredClientName(entry?.name) === name);
         if (!matches.length) throw clientCommandError(`Unknown client "${sanitizeText(name)}".`);
@@ -2642,7 +2644,7 @@ async function clientCommand() {
         removed = matches.length;
         disk.proxy.clientKeys = survivors;
       });
-    } catch (err) {
+    } catch (/** @type {any} */ err) {
       if (err?.clientCommand) clientUsageError(err.message);
       throw err;
     }
@@ -2654,49 +2656,66 @@ async function clientCommand() {
   clientUsageError();
 }
 
+/**
+ * @param {unknown} entries  proxy.clientKeys as the file holds it
+ * @returns {{ name: string, key: string, scope: unknown }[]}
+ */
 function usableConfiguredClients(entries) {
   if (!Array.isArray(entries)) return [];
   return entries
-    .map(entry => ({ name: configuredClientName(entry?.name), key: entry?.key }))
-    .filter(entry => entry.name && typeof entry.key === 'string' && entry.key);
+    .map((/** @type {any} */ entry) => ({ name: configuredClientName(entry?.name), key: entry?.key, scope: entry?.scope }))
+    .filter(/** @returns {entry is { name: string, key: string, scope: unknown }} */ (entry) => !!entry.name && typeof entry.key === 'string' && !!entry.key);
 }
 
+/** @param {unknown} value */
 function configuredClientName(value) {
   if (typeof value !== 'string') return null;
   return value.trim() || null;
 }
 
+/** @param {unknown} value */
 function normalizeClientName(value) {
   if (typeof value !== 'string') return null;
   const name = value.trim();
   return name && !/\p{C}/u.test(name) ? name : null;
 }
 
+/** @param {string} key */
 function maskClientKey(key) {
   if (key.length <= 12) return '*'.repeat(key.length);
   return `${key.slice(0, 5)}…${key.slice(-4)}`;
 }
 
+/** @param {any} config */
 function reloadCredential(config) {
   if (typeof config.proxy?.apiKey === 'string' && config.proxy.apiKey) return config.proxy.apiKey;
-  return usableConfiguredClients(config.proxy?.clientKeys)[0]?.key || '';
+  // Only a key the server reads as full scope may POST /teamclaude/reload: any
+  // other scope value is treated as inference-only and refused the control plane.
+  return usableConfiguredClients(config.proxy?.clientKeys)
+    .find(entry => entry.scope === undefined || entry.scope === 'full')?.key || '';
 }
 
+/**
+ * @param {any} config
+ * @param {string} apiKey
+ */
 async function notifyClientMutation(config, apiKey) {
   try {
     await notifyRunningServer(config, { strict: true, apiKey });
-  } catch (err) {
+  } catch (/** @type {any} */ err) {
     console.error(`Client configuration was saved, but the running server was not reloaded: ${err.message}`);
     process.exit(1);
   }
 }
 
+/** @param {string} message */
 function clientCommandError(message) {
   const error = /** @type {any} */ (new Error(message));
   error.clientCommand = true;
   return error;
 }
 
+/** @param {string|null} [message] */
 function clientUsageError(message = null) {
   if (message) console.error(message);
   console.error(CLIENT_USAGE);
@@ -4511,6 +4530,10 @@ function startTerminalTitleUpdater(accountManager) {
 // than a visible error, since the operator hands it out and it is rejected. It
 // carries its own `apiKey` because the key the CLI just wrote is not the one
 // this process loaded.
+/**
+ * @param {any} config
+ * @param {{ strict?: boolean, apiKey?: string }} [options]
+ */
 async function notifyRunningServer(config, { strict = false, apiKey = config?.proxy?.apiKey || '' } = {}) {
   const port = config?.proxy?.port;
   if (!port) return;
@@ -4536,7 +4559,7 @@ async function notifyRunningServer(config, { strict = false, apiKey = config?.pr
       const data = await res.json().catch(() => ({}));
       throw new Error(typeof data.error === 'string' ? data.error : `HTTP ${res.status}`);
     }
-  } catch (err) {
+  } catch (/** @type {any} */ err) {
     if (err?.cause?.code === 'ECONNREFUSED') return; // no server running
     if (strict) throw err;
   }
