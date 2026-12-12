@@ -70,9 +70,11 @@ the server can resolve it.
 Every candidate is fetched into the persistent repository and checked out as a
 detached worktree. TeamClaude runs its full Node test suite before changing
 `current`. After the atomic switch it restarts the service and verifies both the
-service manager and `current/src/index.js status`. A failed test never activates
-the candidate. A failed restart or health check restores the exact previous
-`current`/`previous` pair, restarts it, and verifies the restored application.
+service manager and a live `/teamclaude/status` answer from the port and key in
+the unit's config: HTTP 2xx with the expected status payload. A failed test
+never activates the candidate. A failed restart or health check restores the
+exact previous `current`/`previous` pair, restarts it, and verifies the restored
+application.
 
 The suite runs beside the live proxy, so it is isolated from it. Its environment
 is built rather than inherited: `PATH`, `LANG`, `LC_ALL`, and a fresh private

@@ -821,27 +821,36 @@ test('a failing candidate suite is not retried, never activates, and removes its
 
 
 // The deploy's health check must come from the service itself, not from the
-// exit code of the candidate's status CLI (a JSON 401 exits 0 there).
-async function statusResponder(statusCode, payload) {
+// exit code of the candidate's status CLI (a JSON 401 exits 0 there). The
+// config is the file the unit was installed with, not this CLI's default path.
+async function statusResponder(statusCode, payload, requiredKey = null) {
   const requests = [];
   const server = createServer((req, res) => {
-    requests.push({ method: req.method, url: req.url, key: req.headers['x-api-key'] ?? null });
-    res.writeHead(statusCode, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(payload));
+    const key = req.headers['x-api-key'] ?? null;
+    requests.push({ method: req.method, url: req.url, key });
+    const authorized = requiredKey === null || key === requiredKey;
+    res.writeHead(authorized ? statusCode : 401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(authorized ? payload : { error: 'unauthorized' }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   return { port, requests, close: () => new Promise(resolve => server.close(resolve)) };
 }
 
+async function deployConfigFile(proxy) {
+  const directory = await fsPromises.mkdtemp(join(tmpdir(), 'teamclaude-deploy-health-'));
+  const path = join(directory, 'teamclaude.json');
+  await fsPromises.writeFile(path, JSON.stringify({ proxy }));
+  return { path, cleanup: () => fsPromises.rm(directory, { recursive: true, force: true }) };
+}
+
 test('a JSON 401 status answer fails deploy health and rolls back', async () => {
   const responder = await statusResponder(401, { error: 'unauthorized' });
+  const config = await deployConfigFile({ port: responder.port, apiKey: 'deploy-key' });
   try {
     const fx = fixture();
-    fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
-    fx.dependencies.loadConfig = async () => ({
-      proxy: { port: responder.port, apiKey: 'deploy-key' },
-    });
+    fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout, { configPath: config.path });
+    fx.dependencies.loadConfig = async () => { throw new Error('must not read the process config'); };
     delete fx.dependencies.checkHealth;
     await assert.rejects(
       createDeployManager(fx.dependencies).deployRef({ ref: 'master' }),
@@ -854,19 +863,20 @@ test('a JSON 401 status answer fails deploy health and rolls back', async () => 
     assert.ok(fx.calls.includes('restoreSelection'));
   } finally {
     await responder.close();
+    await config.cleanup();
   }
 });
 
-test('a 2xx status payload passes deploy health', async () => {
+test('a 2xx status payload passes deploy health from the unit config', async () => {
   const responder = await statusResponder(200, {
     accounts: [], server: { pid: 4321, port: 3456 },
   });
+  const config = await deployConfigFile({ port: responder.port, apiKey: 'deploy-key' });
   try {
     const fx = fixture();
-    fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
-    fx.dependencies.loadConfig = async () => ({
-      proxy: { port: responder.port, apiKey: 'deploy-key' },
-    });
+    fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout, { configPath: config.path });
+    // The unit's config is the only one that may be read.
+    fx.dependencies.loadConfig = async () => { throw new Error('must not read the process config'); };
     delete fx.dependencies.checkHealth;
     const result = await createDeployManager(fx.dependencies).deployRef({ ref: 'master' });
     assert.equal(result.ok, true);
@@ -875,17 +885,17 @@ test('a 2xx status payload passes deploy health', async () => {
     assert.equal(responder.requests[0].key, 'deploy-key');
   } finally {
     await responder.close();
+    await config.cleanup();
   }
 });
 
 test('a 200 answer without the status payload shape fails health', async () => {
   const responder = await statusResponder(200, { ok: true });
+  const config = await deployConfigFile({ port: responder.port, apiKey: 'deploy-key' });
   try {
     const fx = fixture();
-    fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout);
-    fx.dependencies.loadConfig = async () => ({
-      proxy: { port: responder.port, apiKey: 'deploy-key' },
-    });
+    fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout, { configPath: config.path });
+    fx.dependencies.loadConfig = async () => { throw new Error('must not read the process config'); };
     delete fx.dependencies.checkHealth;
     await assert.rejects(
       createDeployManager(fx.dependencies).deployRef({ ref: 'master' }),
@@ -894,6 +904,57 @@ test('a 200 answer without the status payload shape fails health', async () => {
     assert.ok(fx.calls.includes('restoreSelection'));
   } finally {
     await responder.close();
+    await config.cleanup();
+  }
+});
+
+test('a wildcard proxy.host probes loopback', async () => {
+  for (const bound of ['0.0.0.0', '::']) {
+    const config = await deployConfigFile({ port: 3456, host: bound });
+    try {
+      const seen = [];
+      const fx = fixture();
+      fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout, { configPath: config.path });
+      fx.dependencies.fetch = async (url) => {
+        seen.push(url);
+        return {
+          ok: true,
+          json: async () => ({ accounts: [], server: { pid: 1 } }),
+        };
+      };
+      delete fx.dependencies.checkHealth;
+      const result = await createDeployManager(fx.dependencies).deployRef({ ref: 'master' });
+      assert.equal(result.ok, true);
+      assert.deepEqual(seen, ['http://127.0.0.1:3456/teamclaude/status']);
+    } finally {
+      await config.cleanup();
+    }
+  }
+});
+
+test('a client-key-only host sends a full-scope key, never an inference key', async () => {
+  const responder = await statusResponder(200, {
+    accounts: [], server: { pid: 77, port: 3456 },
+  }, 'full-key');
+  const config = await deployConfigFile({
+    port: responder.port,
+    trustLoopback: false,
+    clientKeys: [
+      { name: 'analytics', key: 'inference-key', scope: 'inference' },
+      { name: 'operator', key: 'full-key', scope: 'full' },
+    ],
+  });
+  try {
+    const fx = fixture();
+    fx.dependencies.readDeployment = async () => deploymentMetadata(fx.layout, { configPath: config.path });
+    delete fx.dependencies.checkHealth;
+    const result = await createDeployManager(fx.dependencies).deployRef({ ref: 'master' });
+    assert.equal(result.ok, true);
+    assert.equal(responder.requests[0].key, 'full-key');
+    assert.equal(responder.requests.some(request => request.key === 'inference-key'), false);
+  } finally {
+    await responder.close();
+    await config.cleanup();
   }
 });
 

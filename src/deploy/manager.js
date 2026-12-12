@@ -89,17 +89,42 @@ function isReadyStatus(payload) {
 }
 
 /**
+ * The credential the status endpoint needs: the shared key when set, otherwise
+ * the first usable full-scope client key. Never logged.
+ * @param {any} proxy
+ * @returns {string | null}
+ */
+function deployStatusKey(proxy) {
+  if (typeof proxy?.apiKey === 'string' && proxy.apiKey) return proxy.apiKey;
+  const entries = Array.isArray(proxy?.clientKeys) ? proxy.clientKeys : [];
+  for (const entry of entries) {
+    if (typeof entry?.name !== 'string' || !entry.name.trim()) continue;
+    if (typeof entry.key !== 'string' || !entry.key) continue;
+    // Absent scope is full, the same reading the server's auth gate uses.
+    if (entry.scope === undefined || entry.scope === 'full') return entry.key;
+  }
+  return null;
+}
+
+/**
  * @param {any} config
+ * @param {typeof fetch} [fetchImpl]
  * @returns {Promise<boolean>}
  */
-async function probeProxyHealth(config) {
-  const port = Number(config?.proxy?.port);
-  if (!Number.isInteger(port)) return false;
+async function probeProxyHealth(config, fetchImpl = fetch) {
+  const proxy = config?.proxy;
+  const port = Number(proxy?.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  // Dial where the unit binds. A wildcard is not an address; loopback is.
+  const configured = typeof proxy?.host === 'string' && proxy.host ? proxy.host : '127.0.0.1';
+  const host = configured === '0.0.0.0' || configured === '::' ? '127.0.0.1' : configured;
+  const authority = host.includes(':') ? `[${host}]` : host;
+  const key = deployStatusKey(proxy);
   /** @type {Record<string, string>} */
   const headers = {};
-  if (config.proxy.apiKey) headers['x-api-key'] = config.proxy.apiKey;
+  if (key) headers['x-api-key'] = key;
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, {
+    const response = await fetchImpl(`http://${authority}:${port}/teamclaude/status`, {
       headers,
       signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS),
     });
@@ -357,9 +382,15 @@ export function createDeployManager(dependencies = {}) {
     }
   });
 
-  const checkHealth = dependencies.checkHealth || (async () => {
+  // Read the config the unit was installed with: this CLI may run with another
+  // HOME or TEAMCLAUDE_CONFIG than the service does.
+  const readHealthConfig = dependencies.readHealthConfig || (async (/** @type {any} */ metadata) => (
+    JSON.parse(await fs.readFile(metadata.configPath, 'utf8'))
+  ));
+  const probeFetch = dependencies.fetch || fetch;
+  const checkHealth = dependencies.checkHealth || (async (/** @type {any} */ metadata) => {
     try {
-      return await probeProxyHealth(await loadConfig());
+      return await probeProxyHealth(await readHealthConfig(metadata), probeFetch);
     } catch {
       return false;
     }
