@@ -72,9 +72,9 @@ function statedWindow(bucket, flag, accounts) {
 
 // Backend windows carry the provider's own units, so they never join a fleet
 // aggregate; the same exclusion the account aggregates apply by source.
-// Readings stay raw above 1 (overage is real, and it must win the comparison
-// and the weighting before the wire conversion caps the pool value), but a
-// negative reading is floored at 0: no reading can mean negative spend.
+// Readings stay raw above 1 so overage still picks the tighter own/shared
+// window and its reset (familyRow caps the contribution before weighting);
+// a negative reading is floored at 0: no reading can mean negative spend.
 /** @param {any} bucket */
 function reading(bucket) {
   if (bucket == null || String(bucket.source).startsWith('backend')) return null;
