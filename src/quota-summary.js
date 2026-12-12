@@ -168,6 +168,10 @@ export function buildQuotaSummary(accounts, now = Date.now()) {
       // account-manager.js). Tells "no limit" from "not reported" where
       // `buckets.fiveHour` is null for both.
       sessionWindow: typeof account.quota?.sessionWindowStated === 'boolean' ? account.quota.sessionWindowStated : null,
+      // The weekly counterpart (a Team seat meters none): false once a reading
+      // said so, null before one has. Tells "no weekly limit" from "not
+      // reported" where `buckets.weeklyShared` is null for both.
+      weeklyWindow: typeof account.quota?.weeklyWindowStated === 'boolean' ? account.quota.weeklyWindowStated : null,
       buckets: accountBuckets(account.quota || {}),
       // Prepaid API credit (api-credit.js), and like `monthly` above the key
       // appears only on an account that has some: money, not a utilization
