@@ -90,7 +90,12 @@ renews first, the proxy or Claude Code, leaves the other holding a refresh
 token that no longer works: Claude Code asks for a new login, or the account
 goes into `error` here (`re-login` in the TUI). The first renewal can be the
 import itself, when the copied access token has already expired, so Claude Code
-may need a new login straight away.
+may need a new login straight away. An import of a credential the pool already
+holds (the same refresh or access token in the config) renews nothing and
+writes nothing: it prints `already in the pool as "<name>"` and exits. That
+check reads the config at that moment, so it rules out only credentials already
+pooled then, and only those whose tokens the config holds inline (not an entry
+that delegates to a file with `importFrom`).
 
 ## Delegating credentials to a file (`importFrom`)
 
@@ -137,8 +142,9 @@ teamclaude remove user@example.com --org Acme
 ## Managing accounts
 
 ```bash
-teamclaude accounts             # list accounts with tier and token status
+teamclaude accounts             # list accounts with tier and token status (never renews)
 teamclaude accounts -v          # also show token expiry times
+teamclaude accounts --refresh   # renew tokens about to expire: offline maintenance, stop the server first
 teamclaude remove <name>        # remove an account (by name or email)
 teamclaude disable <name>       # temporarily exclude it from rotation
 teamclaude enable <name>        # re-enable it (also clears a stuck error state)
@@ -151,7 +157,7 @@ teamclaude routing <name> none  # clear it
 teamclaude routing <name> --check  # test the proxy the account already has
 ```
 
-`teamclaude accounts` reads the profile, and first renews a token about to expire, only for Claude logins. Those are Anthropic's endpoints, so a Codex account's tokens and a [third-party backend](#third-party-backend-accounts)'s key are never sent there: those rows are listed as `Codex` and `third-party backend`. `teamclaude api <path>` likewise resolves a path against the account's own host: `https://chatgpt.com` for a Codex login, `upstream` for a backend. With no `--account` it uses the first Claude login, or the first Codex login for an absolute `https://chatgpt.com/…` URL; an absolute URL on a provider's own host is refused when no login of that provider is configured. Any other absolute URL is used as given, so name the account with `--account`.
+`teamclaude accounts` never renews a token: a renewal rotates the refresh token, and a running server holding the same one would be left with a dead copy. An expired one is listed as `token expired — the server renews it on next use`, and its profile is not read. `teamclaude accounts --refresh` renews the tokens about to expire, saves them under the config lock, and asks a running server to reload; it is offline maintenance, so stop the server first: running it beside a live server can race the server's own renewals. `teamclaude accounts` reads the profile, and `--refresh` renews, only for Claude logins. Those are Anthropic's endpoints, so a Codex account's tokens and a [third-party backend](#third-party-backend-accounts)'s key are never sent there: those rows are listed as `Codex` and `third-party backend`. `teamclaude api <path>` likewise resolves a path against the account's own host: `https://chatgpt.com` for a Codex login, `upstream` for a backend. With no `--account` it uses the first Claude login, or the first Codex login for an absolute `https://chatgpt.com/…` URL; an absolute URL on a provider's own host is refused when no login of that provider is configured. Any other absolute URL is used as given, so name the account with `--account`.
 
 A rename keeps quota readings, and an account removed and added back as a new entry starts with none. The first start after upgrading can still match them by name. Sessions launched with `TC_ACCT=<old name>` pin by name and need relaunching with the new one.
 

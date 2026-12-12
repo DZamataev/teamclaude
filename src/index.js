@@ -1465,7 +1465,28 @@ async function importCommand() {
     }
   }
 
+  // A credential the pool already holds is not imported again: renewing it
+  // here would rotate the refresh token the running server holds and leave
+  // that copy dead. Checked against the config as it is now, so it rules out
+  // only credentials already pooled at this moment.
+  const pooled = pooledAccountFor(await loadConfig(), creds);
+  if (pooled) {
+    console.log(`already in the pool as "${sanitizeText(pooled.name)}"`);
+    return;
+  }
+
   await upsertOAuthAccount(name, creds, 'import', routing, store);
+}
+
+/**
+ * The account whose config row holds the same refresh token, or access token,
+ * as `creds`; null when none does.
+ * @param {Record<string, any>|null} config
+ * @param {Record<string, any>} creds
+ */
+function pooledAccountFor(config, creds) {
+  const same = (/** @type {unknown} */ held, /** @type {unknown} */ given) => typeof given === 'string' && given !== '' && held === given;
+  return (config?.accounts || []).find((/** @type {Record<string, any>} */ a) => same(a?.refreshToken, creds.refreshToken) || same(a?.accessToken, creds.accessToken)) || null;
 }
 
 // ── login ───────────────────────────────────────────────────
@@ -2815,11 +2836,16 @@ async function accountsCommand() {
   const isClaudeLogin = (/** @type {Record<string, any>} */ a) => a.type === 'oauth'
     && providerOf(a) === 'anthropic' && !a.upstream && !isLongLived(a);
 
-  // Refresh expired tokens before fetching profiles. Each call goes by the
-  // account's own routing when it has one — this is that account's traffic.
+  // Listing never renews: a renewal rotates the refresh token, and a running
+  // server holding the same token would be left with a dead copy. The server
+  // renews on next use. `--refresh` is offline maintenance: it renews tokens
+  // about to expire, saves them, and asks a running server to reload.
+  const renewNow = args.includes('--refresh');
+  // Each renewal goes by the account's own routing when it has one — this is
+  // that account's traffic.
   const refreshed = [];
   await Promise.all(config.accounts.map(async (a) => {
-    if (!isClaudeLogin(a) || !a.refreshToken) return;
+    if (!renewNow || !isClaudeLogin(a) || !a.refreshToken) return;
     if (!isTokenExpiringSoon(a.expiresAt)) return;
     try {
       // Through the callback.net lock when signed in there, as the running
@@ -2856,10 +2882,14 @@ async function accountsCommand() {
     });
   }
 
+  if (renewNow && refreshed.length > 0) await notifyRunningServer(config);
+
+  // An expired access token cannot read the profile, and is not renewed here.
+  const expired = (/** @type {Record<string, any>} */ a) => isClaudeLogin(a) && !!a.refreshToken && isTokenExpired(a.expiresAt);
   // Fetch profiles in parallel for the Claude logins
   const profiles = await Promise.all(
     config.accounts.map(a =>
-      isClaudeLogin(a) && a.accessToken ? fetchProfile(a.accessToken, accountRouting(a, localListener(config))) : null
+      isClaudeLogin(a) && a.accessToken && !expired(a) ? fetchProfile(a.accessToken, accountRouting(a, localListener(config))) : null
     )
   );
 
@@ -2942,6 +2972,7 @@ async function accountsCommand() {
     const hasProfile = p && !p.error;
     const tier = hasProfile ? (p.hasClaudeMax ? 'Max' : p.hasClaudePro ? 'Pro' : 'subscription') : null;
     const status = hasProfile ? `Claude ${tier}`
+      : expired(a) ? 'token expired — the server renews it on next use'
       : providerOf(a) === 'codex' ? 'Codex'
       : a.upstream ? 'third-party backend'
       : isLongLived(a) ? 'long-lived token, inference only'
@@ -4068,7 +4099,10 @@ Commands:
   attach              Open the live dashboard against a running server; s
                       switches account, R reloads config, q leaves it running
   dashboard           Open the web dashboard of a running server in the browser
-  accounts            List configured accounts
+  accounts            List configured accounts (never renews a token; --refresh
+                      renews ones about to expire and saves them: offline
+                      maintenance, stop the server first; running it beside a
+                      live server can race its renewals)
   client <sub>        Manage per-client proxy keys: add | list | remove
   switch [NAME]       Make the running server prefer one account (as 's' in the
                       TUI does); with no NAME, list accounts and mark the current
