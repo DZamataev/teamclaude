@@ -7,6 +7,13 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 export const DEPLOYMENT_OWNER = 'teamclaude-git-deploy-v1';
 export const SERVICE_LABEL = 'com.karpeleslab.teamclaude';
 export const UNIT_NAME = 'teamclaude.service';
+// The service's graceful stop is the configured drain plus a token barrier and
+// final flush; this bounds systemd's wait. The deploy command waits longer, so
+// it learns the job's outcome instead of racing it.
+export const SYSTEMD_STOP_TIMEOUT_SECONDS = 75;
+export const SYSTEMD_COMMAND_TIMEOUT_MS = (SYSTEMD_STOP_TIMEOUT_SECONDS + 45) * 1_000;
+const SYSTEMD_SETTLE_TIMEOUT_MS = 60_000;
+const SYSTEMD_SETTLE_POLL_MS = 500;
 
 /**
  * @param {string} command
@@ -19,6 +26,7 @@ function defaultRun(command, argv, { stdio = 'pipe', timeoutMs = 30_000 } = {}) 
     code: result.status ?? 1,
     stdout: result.stdout || '',
     stderr: result.stderr || result.error?.message || '',
+    timedOut: /** @type {any} */ (result.error)?.code === 'ETIMEDOUT',
   };
 }
 
@@ -58,6 +66,7 @@ WorkingDirectory=${layout.current}
 ExecStart=${nodePath} ${join(layout.current, 'src', 'index.js')} server --headless
 Restart=always
 RestartSec=5
+TimeoutStopSec=${SYSTEMD_STOP_TIMEOUT_SECONDS}
 Environment=PATH=${servicePath(nodePath)}
 Environment=TEAMCLAUDE_CONFIG=${layout.configPath}
 Environment=TEAMCLAUDE_DISABLE_AUTOUPDATE=1
@@ -134,6 +143,7 @@ export function createDeployServiceAdapter({
   fs = fsPromises,
   uid = process.getuid?.() ?? 0,
   now = () => new Date(),
+  sleep = (/** @type {number} */ milliseconds) => new Promise(resolve => setTimeout(resolve, milliseconds)),
 } = {}) {
   if (!layout) throw new Error('A deployment layout is required');
   const domain = `gui/${uid}`;
@@ -147,6 +157,49 @@ export function createDeployServiceAdapter({
     }
     return result;
   };
+
+  /** @param {string} output */
+  function parseSystemdShow(output) {
+    /** @type {Record<string, string>} */
+    const values = {};
+    for (const line of output.split('\n')) {
+      const separator = line.indexOf('=');
+      if (separator > 0) values[line.slice(0, separator)] = line.slice(separator + 1);
+    }
+    return values;
+  }
+
+  /**
+   * A timed-out `systemctl stop`/`restart` leaves the job running. Follow it to
+   * completion instead of reporting failure while systemd is still acting.
+   * @param {string[]} argv
+   * @param {(state: Record<string, string>) => boolean} healthy
+   */
+  async function settleSystemdJob(argv, healthy) {
+    const result = run('systemctl', argv, { timeoutMs: SYSTEMD_COMMAND_TIMEOUT_MS });
+    if (result.code === 0) return result;
+    if (!result.timedOut) {
+      const detail = result.stderr.trim() || result.stdout.trim() || `exit ${result.code}`;
+      throw new Error(`systemctl ${argv.join(' ')} failed (${result.code}): ${detail}`);
+    }
+    const deadline = Date.now() + SYSTEMD_SETTLE_TIMEOUT_MS;
+    /** @type {Record<string, string>} */
+    let state = {};
+    while (Date.now() < deadline) {
+      const shown = run('systemctl', ['show', '-p', 'ActiveState,SubState,Job', UNIT_NAME], { timeoutMs: 5_000 });
+      if (shown.code === 0) {
+        state = parseSystemdShow(shown.stdout);
+        if (!state.Job) {
+          if (healthy(state)) return result;
+          break;
+        }
+      }
+      await sleep(SYSTEMD_SETTLE_POLL_MS);
+    }
+    throw new Error(
+      `systemctl ${argv[0]} ${UNIT_NAME} timed out; final state ${state.ActiveState || 'unknown'}/${state.SubState || 'unknown'}`,
+    );
+  }
 
   /** @param {string} path */
   async function exists(path) {
@@ -267,7 +320,10 @@ export function createDeployServiceAdapter({
 
   async function stop() {
     if (layout.kind === 'systemd') {
-      checked('systemctl', ['stop', UNIT_NAME]);
+      await settleSystemdJob(
+        ['stop', UNIT_NAME],
+        state => state.ActiveState === 'inactive' || state.ActiveState === 'failed',
+      );
       return;
     }
     const result = run('launchctl', ['bootout', serviceTarget]);
@@ -293,8 +349,11 @@ export function createDeployServiceAdapter({
   }
 
   async function restart() {
-    if (layout.kind === 'systemd') checked('systemctl', ['restart', UNIT_NAME]);
-    else checked('launchctl', ['kickstart', '-k', serviceTarget]);
+    if (layout.kind === 'systemd') {
+      await settleSystemdJob(['restart', UNIT_NAME], state => state.ActiveState === 'active');
+      return;
+    }
+    checked('launchctl', ['kickstart', '-k', serviceTarget]);
   }
 
   async function removeOwnedDefinition() {

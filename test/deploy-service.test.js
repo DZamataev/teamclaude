@@ -47,6 +47,7 @@ test('systemd definition is boot-persistent and deployment-owned', () => {
   assert.match(unit, /WorkingDirectory=\/root\/deploy\/current/);
   assert.match(unit, /ExecStart=\/absolute\/node \/root\/deploy\/current\/src\/index\.js server --headless/);
   assert.match(unit, /Restart=always/);
+  assert.match(unit, /TimeoutStopSec=75/);
   assert.match(unit, /Environment=TEAMCLAUDE_DISABLE_AUTOUPDATE=1/);
   assert.match(unit, /WantedBy=multi-user\.target/);
   assert.equal(isDeploymentOwnedDefinition(unit), true);
@@ -100,6 +101,68 @@ test('systemd install separates enable from start and reports state', async (t) 
   assert.deepEqual(await adapter.status(), {
     kind: 'systemd', installed: true, enabled: true, running: true, detail: 'active',
   });
+});
+
+test('systemd stop and restart allow for TimeoutStopSec before the CLI gives up', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'tc-deploy-service-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const rec = recorder();
+  const adapter = createDeployServiceAdapter({ layout: layout(home, 'linux'), run: rec.run, sleep: async () => {} });
+  await adapter.stop();
+  await adapter.restart();
+  assert.deepEqual(rec.calls.map(c => c.call), [
+    'systemctl stop teamclaude.service',
+    'systemctl restart teamclaude.service',
+  ]);
+  assert.equal(rec.calls[0].options.timeoutMs, 120_000);
+  assert.equal(rec.calls[1].options.timeoutMs, 120_000);
+});
+
+test('a timed-out restart is followed until the unit is active', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'tc-deploy-service-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const calls = [];
+  const showStates = [
+    { code: 0, stdout: 'ActiveState=activating\nSubState=start\nJob=42 /org/freedesktop/systemd1/job/42\n', stderr: '' },
+    { code: 0, stdout: 'ActiveState=active\nSubState=running\nJob=\n', stderr: '' },
+  ];
+  let restarted = false;
+  let sleeps = 0;
+  const run = (command, argv) => {
+    const call = [command, ...argv].join(' ');
+    calls.push(call);
+    if (argv[0] === 'restart') {
+      restarted = true;
+      return { code: 1, stdout: '', stderr: 'timed out', timedOut: true };
+    }
+    if (argv[0] === 'show') return showStates.shift();
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const adapter = createDeployServiceAdapter({
+    layout: layout(home, 'linux'), run, sleep: async () => { sleeps += 1; },
+  });
+  await adapter.restart();
+  assert.equal(restarted, true);
+  assert.deepEqual(calls, [
+    'systemctl restart teamclaude.service',
+    'systemctl show -p ActiveState,SubState,Job teamclaude.service',
+    'systemctl show -p ActiveState,SubState,Job teamclaude.service',
+  ]);
+  assert.equal(sleeps, 1);
+});
+
+test('a timed-out restart that settles failed reports the final state', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'tc-deploy-service-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const run = (command, argv) => {
+    if (argv[0] === 'restart') return { code: 1, stdout: '', stderr: 'timed out', timedOut: true };
+    if (argv[0] === 'show') {
+      return { code: 0, stdout: 'ActiveState=failed\nSubState=failed\nJob=\n', stderr: '' };
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const adapter = createDeployServiceAdapter({ layout: layout(home, 'linux'), run, sleep: async () => {} });
+  await assert.rejects(adapter.restart(), /final state failed\/failed/);
 });
 
 test('LaunchAgent stop, start, restart, status, and logs use the user domain', async (t) => {

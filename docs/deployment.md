@@ -70,9 +70,11 @@ the server can resolve it.
 Every candidate is fetched into the persistent repository and checked out as a
 detached worktree. TeamClaude runs its full Node test suite before changing
 `current`. After the atomic switch it restarts the service and verifies both the
-service manager and `current/src/index.js status`. A failed test never activates
-the candidate. A failed restart or health check restores the exact previous
-`current`/`previous` pair, restarts it, and verifies the restored application.
+service manager and a live `/teamclaude/status` answer from the port and key in
+the unit's config: HTTP 2xx with the expected status payload. A failed test
+never activates the candidate. A failed restart or health check restores the
+exact previous `current`/`previous` pair, restarts it, and verifies the restored
+application.
 
 The suite runs beside the live proxy, so it is isolated from it. Its environment
 is built rather than inherited: `PATH`, `LANG`, `LC_ALL`, and a fresh private
@@ -87,7 +89,9 @@ On a root Linux host with a running or degraded systemd, the suite runs in a
 transient `teamclaude-candidate-<id>.scope` capped by `MemoryMax=800M`,
 `MemorySwapMax=512M`, and `CPUWeight=20`, with `oom_score_adj=500` and
 `nice 19`. A timeout fails the deploy and kills the whole scope, waiting up to
-15 seconds for it to become inactive before the home is removed. The 800M cap
+15 seconds for it to become inactive before the home is removed; the managed
+scope is torn down after every candidate run, including a nonzero exit, so
+workers left by an early runner exit do not survive. The 800M cap
 was calibrated on a 957 MB / 1 vCPU replica, where the candidate suite's tree
 peaked at ~580 MiB summed RSS, plus 30% margin. Another host can override it for
 one deploy with `TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX` /
@@ -95,7 +99,10 @@ one deploy with `TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX` /
 `K`, `M`, or `G` suffix, an invalid value or a zero memory cap is ignored with a
 warning, and zero is still valid for swap. Without systemd the same command runs
 under `choom` and `nice`, or under `nice` alone on macOS; the deploy prints which
-path it used. A suite failure inside the cap is a deploy failure, never retried.
+path it used. That fallback has no process group, so a timeout or an early runner
+exit stops only the direct process and cannot reap descendants; use a systemd
+host for full containment. A suite failure inside the cap is a deploy failure,
+never retried.
 
 The candidate worktree is retained when deployment fails, making it available
 for diagnosis.
@@ -121,7 +128,11 @@ uses:
 The systemd unit is enabled under `multi-user.target`, uses `Restart=always`,
 and starts the last selected `current` release after a reboot. It records an
 absolute Node executable rather than depending on systemd's minimal PATH, so an
-NVM installation is supported.
+NVM installation is supported. It sets `TimeoutStopSec=75`, matching the
+application's drain plus token barrier and final flush. The deploy command waits
+up to 120 seconds for a stop or restart; if that call times out it follows the
+systemd job to its final state before deciding whether to roll back, rather than
+racing the still-pending restart.
 
 Useful checks are:
 
