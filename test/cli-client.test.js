@@ -249,6 +249,29 @@ test('client list with no server shows ? for unknown values and — for no limit
   assert.equal(rows[1].spentUsd, null);
 });
 
+test('client list reads status keylessly when no full-scope credential exists', async t => {
+  // The reload path falls back to a keyless loopback request, and status does
+  // the same: an install with only inference keys still shows its spend rather
+  // than turning every value into "unknown".
+  const server = await spawnServer({
+    config: () => ({
+      proxy: { clientKeys: [{ name: 'agent', key: 'tc-inference-key-long-enough', scope: 'inference', weeklyUsd: 5 }] },
+      upstream: 'http://127.0.0.1:9',
+      upstreamProxy: false,
+      accounts: [{ name: 'api', type: 'apikey', apiKey: 'k1' }],
+    }),
+    signal: t.signal,
+  });
+  t.after(() => server.stop());
+
+  const res = await runCli(server.configPath, ['client', 'list', '--json']);
+  assert.equal(res.code, 0, res.stderr);
+  const [row] = JSON.parse(res.stdout);
+  assert.equal(row.weeklyUsd, 5);
+  assert.equal(row.spentUsd, 0, 'a keyless loopback status read answered');
+  assert.equal(row.lastUsed, null, 'reachable but never used');
+});
+
 test('client rotate replaces the key, keeps every other field and reloads a running server', async t => {
   const server = await spawnServer({
     config: () => ({

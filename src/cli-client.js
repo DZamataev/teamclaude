@@ -409,7 +409,10 @@ function printTable(rows) {
 /**
  * One status read with the credential that may reach the control plane: the
  * same selection the reload path uses, so an inference-scoped entry is never
- * chosen. null means no usable answer (not running, refused, or >1s silent).
+ * chosen. `null` means no configured key is full-scope; like the reload path,
+ * the request then goes keyless (''), which a default `trustLoopback` server
+ * accepts from this machine. Only a server that refuses keyless loopback (or
+ * does not answer within 1s) leaves the values unknown.
  * @param {any} config
  */
 async function readStatus(config) {
