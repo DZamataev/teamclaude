@@ -145,3 +145,27 @@ test('an Upgrade through the tunnel is relayed without usage-dimension headers',
     tlsSock.destroy(); closeHard(proxy); closeHard(upstream);
   }
 });
+
+// Proxy-Authorization is the credential for the hop to this proxy. A client
+// that repeats it inside the tunnel must not hand it to the destination; its
+// own Authorization and the handshake's headers still go through.
+test('an Upgrade through the tunnel drops Proxy-Authorization and the other hop-by-hop headers', T, async () => {
+  const { caCertPem, upstream, upPort, proxy, proxyPort, handshakes } = await setup();
+  const tlsSock = await connectThroughProxy(proxyPort, `127.0.0.1:${upPort}`, caCertPem);
+  try {
+    const reply = await upgradeOver(tlsSock, `127.0.0.1:${upPort}`,
+      'Proxy-Authorization: Basic cHJveHk6a2V5\r\nKeep-Alive: timeout=5\r\nSec-WebSocket-Key: test-ws-key\r\nSec-WebSocket-Version: 13\r\n');
+    assert.match(reply, /101 Switching Protocols/);
+    assert.equal(handshakes.length, 1);
+    const seen = handshakes[0];
+    assert.equal(seen['proxy-authorization'], undefined, 'the proxy-hop credential must not reach the destination');
+    assert.equal(seen['keep-alive'], undefined);
+    assert.equal(seen.authorization, 'Bearer client-own-token');
+    assert.equal(seen.upgrade, 'websocket');
+    assert.match(seen.connection, /upgrade/i);
+    assert.equal(seen['sec-websocket-key'], 'test-ws-key');
+    assert.equal(seen['sec-websocket-version'], '13');
+  } finally {
+    tlsSock.destroy(); closeHard(proxy); closeHard(upstream);
+  }
+});

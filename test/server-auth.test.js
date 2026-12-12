@@ -94,11 +94,13 @@ test('a remote base-URL client with the wrong Bearer key is rejected before upst
 
 async function upgradeThroughRemoteProxy(headers) {
   let upstreamAuthorization;
+  let upstreamHeaders;
   let upstreamRequests = 0;
   const upstream = http.createServer();
   upstream.on('upgrade', (req, socket) => {
     upstreamRequests += 1;
     upstreamAuthorization = req.headers.authorization;
+    upstreamHeaders = req.headers;
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
     socket.end();
   });
@@ -128,6 +130,7 @@ async function upgradeThroughRemoteProxy(headers) {
     return {
       response: response.toString(),
       upstream: { authorization: upstreamAuthorization, requests: upstreamRequests },
+      upstreamHeaders,
     };
   } finally {
     client.destroy();
@@ -228,4 +231,29 @@ test('an inference-scoped client key presented as a bearer is refused the contro
     await inference.text();
     assert.equal(inference.status, 200);
   }, proxyConfig);
+});
+
+// Proxy-Authorization authenticates the hop to this proxy (a client may send it
+// on a plain base-URL handshake too). Like every other hop-by-hop header but the
+// two the handshake is made of, it stops here; the client's own Authorization
+// is for the destination and passes.
+test('a remote Upgrade drops Proxy-Authorization and the other hop-by-hop headers', async () => {
+  const result = await upgradeThroughRemoteProxy({
+    'x-api-key': 'sk-ant-oat-proxy-key',
+    authorization: 'Bearer client-own-token',
+    'proxy-authorization': 'Basic cHJveHk6a2V5',
+    'keep-alive': 'timeout=5',
+    'sec-websocket-key': 'test-ws-key',
+    'sec-websocket-version': '13',
+  });
+  assert.match(result.response, /101 Switching Protocols/);
+  const seen = result.upstreamHeaders;
+  assert.equal(seen['proxy-authorization'], undefined, 'the proxy-hop credential must not reach upstream');
+  assert.equal(seen['keep-alive'], undefined);
+  assert.equal(seen['x-api-key'], undefined);
+  assert.equal(seen.authorization, 'Bearer client-own-token');
+  assert.equal(seen.upgrade, 'websocket');
+  assert.match(seen.connection, /upgrade/i);
+  assert.equal(seen['sec-websocket-key'], 'test-ws-key');
+  assert.equal(seen['sec-websocket-version'], '13');
 });

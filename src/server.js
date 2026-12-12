@@ -3541,11 +3541,16 @@ export function relayUpgrade(req, socket, head, upstream, sx, { client = null, c
   for (const [key, value] of Object.entries(req.headers)) {
     const lk = key.toLowerCase();
     // Unlike relayStream, do NOT strip 'upgrade'/'connection' here — they ARE
-    // the handshake. Only 'host' (the client transport reconstructs it from
-    // `target`), h2 pseudo-headers, the proxy's own x-api-key (the client's
-    // credential to us, not to upstream) and the usage-dimension headers in
-    // `strip` (the operator's labels, as on the request paths) are dropped.
-    if (lk.startsWith(':') || lk === 'host' || lk === 'x-api-key' || isProxyForwardedHeader(lk)) continue;
+    // the handshake. Every other hop-by-hop header is dropped as the request
+    // relays drop it: 'host' (the client transport reconstructs it from
+    // `target`), and 'proxy-authorization', the credential for THIS hop,
+    // which a destination must never receive. Also h2 pseudo-headers, the
+    // proxy's own x-api-key (the client's credential to us, not to upstream)
+    // and the usage-dimension headers in `strip` (the operator's labels, as on
+    // the request paths). The client's own Authorization is its credential to
+    // the destination and passes.
+    if (lk.startsWith(':') || lk === 'x-api-key' || lk === 'proxy-connection' || isProxyForwardedHeader(lk)) continue;
+    if (HOP_BY_HOP_HEADERS.has(lk) && lk !== 'connection' && lk !== 'upgrade') continue;
     // The handshake's own names are exempt even when configured as a
     // dimension, so the handshake reaches upstream as the client sent it:
     // without connection or upgrade a Node upstream sees a plain request, not
