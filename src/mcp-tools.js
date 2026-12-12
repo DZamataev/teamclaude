@@ -42,6 +42,7 @@ import { isSelfProxy, localListener } from './upstream-proxy.js';
  *   properties?: Record<string, Record<string, any>>,
  *   required?: string[],
  *   write?: boolean,
+ *   raw?: boolean,
  *   auditArgs?: (args: Record<string, any>) => Record<string, any>,
  *   run: (args: Record<string, any>, ctx: ToolContext) => Record<string, any>|Promise<Record<string, any>>,
  * }} Tool `run` throws a ToolFailure or ConfigOpError to refuse with a message
@@ -116,6 +117,10 @@ function fleetStatus({ accountManager, hooks }) {
         provider: a.provider,
         priority: a.priority,
         disabled: a.disabled,
+        // Takes no new conversations while the ones on it stay, and how many
+        // are left (0: nothing has run there for an hour, nothing is open).
+        cordoned: a.cordoned === true,
+        ...(a.cordoned === true ? { cordonRemaining: a.cordonRemaining } : {}),
         status: a.status,
         // Already password-masked by the status payload.
         ...(a.routing ? { routing: a.routing } : {}),
@@ -123,6 +128,9 @@ function fleetStatus({ accountManager, hooks }) {
         ...accountManager.eligibility(index),
         sessions: a.sessions,
         ...(Object.keys(quota).length ? { quota } : {}),
+        // Prepaid API credit (accounts[].credit), as the status payload built
+        // it: amounts, source and as-of, never the admin key behind it.
+        ...(a.credit ? { credit: a.credit } : {}),
         ...(a.rateLimitedUntil ? { rateLimitedUntil: a.rateLimitedUntil } : {}),
         ...(a.pausedUntil ? { pausedUntil: a.pausedUntil } : {}),
       };
@@ -158,13 +166,13 @@ const READ_TOOLS = [
   {
     name: 'get_status',
     title: 'Fleet status',
-    description: 'The running proxy at a glance: server version and uptime, the account in use, and for every account its priority, whether it is disabled, whether rotation can use it right now (and why not), its session count and its known quota windows.',
+    description: 'The running proxy at a glance: server version and uptime, the account in use, and for every account its priority, whether it is disabled, whether rotation can use it right now (and why not), its session count, its known quota windows, and for an API-key account with a credit setting the prepaid credit left this cycle (source "admin" is the organization\'s cost report, "local" an estimate from replies through this proxy).',
     run: (_args, ctx) => fleetStatus(ctx),
   },
   {
     name: 'get_quota',
     title: 'Fleet quota',
-    description: 'Per-account quota utilization and reset times, with tier-weighted fleet aggregates. Reads what the proxy has already observed; it never calls upstream.',
+    description: 'Per-account quota utilization and reset times, with tier-weighted fleet aggregates, and the prepaid credit of any API-key account with a credit setting. Reads what the proxy has already observed; it never calls upstream.',
     run: (_args, { accountManager, hooks }) => ({ ...accountManager.getQuotaSummary(), ...(hooks.getQuotaExtra?.() || {}) }),
   },
   {
@@ -172,6 +180,64 @@ const READ_TOOLS = [
     title: 'Rotation settings',
     description: 'The settings that steer rotation: switch threshold (a 0-1 ratio, or a per-bucket table), session distribution mode, quota probe and keep-warm intervals, the keep-warm schedule, the model routes, the blocked-model patterns, the default client mode, and the MCP access mode.',
     run: (_args, ctx) => tunableSettings(ctx),
+  },
+];
+
+/**
+ * The local-AI tools, listed only while `localAI` is enabled (local-ai.js).
+ * They run inference on the operator's own machine, as /v1/messages does, so
+ * a client key may call them; they change no setting, so they do not wait in
+ * the write queue, whose turn is far shorter than an image takes.
+ * @type {Tool[]}
+ */
+const LOCAL_TOOLS = [
+  {
+    name: 'generate_image',
+    title: 'Generate an image (local AI)',
+    description: 'Generate images on this machine with the local AI image model (localAI.imageModel). Returns the images, and the paths they were saved to under localAI.outputDir. The first request after the model was unloaded waits for it to load, which can take minutes.',
+    properties: {
+      prompt: { type: 'string', description: 'What to draw' },
+      size: { type: 'string', description: 'WIDTHxHEIGHT in pixels, e.g. 1024x1024 (the model\'s default when absent)' },
+      n: { type: 'integer', description: 'How many images, 1 to 4 (default 1)' },
+      seed: { type: 'integer', description: 'Random seed, for a repeatable result' },
+      steps: { type: 'integer', description: 'Denoising steps, 1 to 200 (the model\'s default when absent)' },
+      negative_prompt: { type: 'string', description: 'What to keep out of the image' },
+    },
+    required: ['prompt'],
+    raw: true,
+    run: async (args, { hooks }) => {
+      const localAI = hooks.localAI;
+      if (!localAI?.enabled?.()) throw new ToolFailure('local AI is not enabled on this proxy');
+      const prompt = String(args.prompt);
+      if (!prompt.trim() || prompt.length > 4000) throw new ToolFailure('"prompt" must be 1 to 4000 characters');
+      if (args.size !== undefined && !/^\d{2,4}x\d{2,4}$/.test(args.size)) throw new ToolFailure('"size" must be WIDTHxHEIGHT, e.g. 1024x1024');
+      if (args.n !== undefined && (args.n < 1 || args.n > 4)) throw new ToolFailure('"n" must be 1 to 4');
+      if (args.steps !== undefined && (args.steps < 1 || args.steps > 200)) throw new ToolFailure('"steps" must be 1 to 200');
+      if (args.seed !== undefined && (args.seed < 0 || args.seed > 0xffffffff)) throw new ToolFailure('"seed" must be 0 to 4294967295');
+      if (args.negative_prompt !== undefined && String(args.negative_prompt).length > 2000) throw new ToolFailure('"negative_prompt" must be at most 2000 characters');
+      /** @type {{ model: string, images: Array<{ data: string, mimeType: string, path: string }> }} */
+      let result;
+      try {
+        result = await localAI.generateImage({
+          prompt,
+          size: args.size,
+          n: args.n,
+          seed: args.seed,
+          steps: args.steps,
+          negative_prompt: args.negative_prompt,
+        });
+      } catch (/** @type {any} */ err) {
+        throw new ToolFailure(String(err?.message || err));
+      }
+      const saved = result.images.map((image) => image.path);
+      return {
+        content: [
+          ...result.images.map((image) => ({ type: 'image', data: image.data, mimeType: image.mimeType })),
+          { type: 'text', text: `Generated ${saved.length} image(s) with ${result.model}; saved to: ${saved.join(', ')}` },
+        ],
+        structuredContent: { model: result.model, saved },
+      };
+    },
   },
 ];
 
@@ -193,9 +259,7 @@ function accountIndexFor({ accountManager }, { account, org }) {
 
 /**
  * Change one account in the running fleet and in its config entry, then save,
- * the way the TUI does. Not a file edit plus reload: a reload applies a
- * disk-side priority or disabled flag to the manager without mirroring it onto
- * the entry the next save is built from.
+ * the way the TUI does.
  * @param {ToolContext} ctx
  * @param {Record<string, any>} args
  * @param {(index: number, entry: Record<string, any>|null, entryIndex: number) => void} mutate
@@ -249,14 +313,14 @@ const WRITE_TOOLS = [
   {
     name: 'switch_account',
     title: 'Switch account',
-    description: 'Make one account the preferred one for new requests, as the TUI\'s switch key does. A weak preference: rotation leaves it as soon as it is unavailable or outranked, and the answer says whether traffic will follow.',
+    description: 'Make one account the preferred one for new requests, as the TUI\'s switch key does. The choice is not outranked by priority while the account is available; rotation leaves it once it cannot serve, and the answer says whether traffic will follow.',
     properties: ACCOUNT_ARGS,
     required: ['account'],
     write: true,
     run: (args, ctx) => {
       const index = accountIndexFor(ctx, args);
       ctx.accountManager.setCurrentAccount(index);
-      return { account: ctx.accountManager.accounts[index].name, ...ctx.accountManager.eligibility(index) };
+      return { account: ctx.accountManager.accounts[index].name, ...ctx.accountManager.eligibility(index, { manualSwitch: true }) };
     },
   },
   {
@@ -294,6 +358,29 @@ const WRITE_TOOLS = [
       // on-disk entry, and a missing key leaves a stale `disabled: true` standing.
       if (entry) entry.disabled = !args.enabled;
     }).then(outcome => ({ ...outcome, enabled: args.enabled })),
+  },
+  {
+    name: 'set_account_cordoned',
+    title: 'Cordon an account or put it back',
+    description: 'Cordon an account: no new conversation goes to it, while the ones already on it stay until they finish; get_status says how many are left (cordonRemaining). cordoned false puts it back. Saved to the config file.',
+    properties: { ...ACCOUNT_ARGS, cordoned: { type: 'boolean' } },
+    required: ['account', 'cordoned'],
+    write: true,
+    run: (args, ctx) => changeAccount(ctx, args, (index, entry) => {
+      ctx.accountManager.setCordoned(index, args.cordoned);
+      // An explicit boolean, as set_account_enabled writes, for the same reason.
+      if (entry) entry.cordoned = args.cordoned;
+    }).then(outcome => ({ ...outcome, cordoned: args.cordoned })),
+  },
+  {
+    name: 'release_account_pins',
+    title: 'Release the conversations pinned to an account',
+    description: 'Delete the pins on an account, leaving it in service: each conversation is placed again on its next request by the normal ranking. Not saved: pins live in the running server. A session pin or TC_ACCT pin is left alone.',
+    properties: ACCOUNT_ARGS,
+    required: ['account'],
+    write: true,
+    // accountIndexFor has already refused an account that is not there.
+    run: (args, ctx) => /** @type {Record<string, any>} */ (ctx.accountManager.releasePins(accountIndexFor(ctx, args))),
   },
   {
     name: 'set_account_priority',
@@ -566,7 +653,10 @@ function argumentProblem(tool, args) {
  * @returns {import('./mcp.js').ToolSet}
  */
 export function createToolSet(mode, ctx, { writeTimeoutMs = WRITE_TIMEOUT_MS, writeQueueDepth = WRITE_QUEUE_DEPTH } = {}) {
-  const tools = new Map([...READ_TOOLS, ...(mode === 'full' ? WRITE_TOOLS : [])].map(tool => [tool.name, tool]));
+  // The local-AI tools are listed while the config enables local AI, read
+  // when the tool set is built: per MCP request, so a reload shows at once.
+  const localTools = ctx.hooks?.localAI?.enabled?.() ? LOCAL_TOOLS : [];
+  const tools = new Map([...READ_TOOLS, ...localTools, ...(mode === 'full' ? WRITE_TOOLS : [])].map(tool => [tool.name, tool]));
 
   const caller = ctx.client ? sanitizeText(ctx.client) : 'a local caller';
   /** @type {(tool: Tool, args: Record<string, any>, outcome: string) => void} */
@@ -584,6 +674,8 @@ export function createToolSet(mode, ctx, { writeTimeoutMs = WRITE_TIMEOUT_MS, wr
       // line is a record of what happened, not of what was attempted, so a call
       // that was refused or blew up never reads like a change that went through.
       if (tool.write) audit(tool, args, '');
+      // A tool that builds its own MCP result (image content) hands it back as is.
+      if (tool.raw) return value;
       return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value };
     } catch (err) {
       /** @type {string} */

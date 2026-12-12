@@ -80,12 +80,31 @@ export const ADAPTIVE_DEFAULTS = {
   // as fast as the taper shrinks and the two cancel, leaving no protection at
   // the wall at all — the cap is what lets the taper win there.
   maxBurnBoost: 4,
+
+  // "burndown" (this file's score, and the default) or "pressure": a new
+  // session's score is P / (1 + load), P being the expiry pressure the band
+  // already computes (room under the account's caps per second to its governing
+  // weekly reset), so sessions land in proportion to how soon each account's
+  // quota expires. Only placement reads it: whether a pinned session moves
+  // stays on burndown. See AccountManager._placementPressure.
+  scoring: 'burndown',
+  // Under "pressure" only: scale a placement's score by the room left in the
+  // account's 5-hour window, so an account near that wall takes fewer new
+  // sessions. See fiveHourHeadroomFraction.
+  pressureFiveHour: false,
+  // Under "pressure" only: how far below an account's own 5-hour cap (or below a
+  // full window, with no cap) new sessions stop being placed on it, while
+  // another account of its priority can take them. 0 turns it off. See
+  // AccountManager._withoutFiveHourSoft.
+  fiveHourSoftMargin: 0,
 };
+
+export const SCORING_MODES = ['burndown', 'pressure'];
 
 // The fields that are fractions of a window, or EWMA weights: bounded to the
 // unit interval, and the alphas additionally non-zero (an alpha of 0 would
 // mean "never learn", which is a request the learner cannot honour).
-const UNIT_FIELDS = ['minReserve', 'maxReserve'];
+const UNIT_FIELDS = ['minReserve', 'maxReserve', 'fiveHourSoftMargin'];
 const ALPHA_FIELDS = ['burnAlpha', 'concBackoff', 'concGrowth', 'concBackoffTo'];
 const POSITIVE_FIELDS = ['maxSampleAgeMs', 'lookaheadMs', 'burnWindowMs', 'initialConcCap', 'minConcCap', 'maxConcCap'];
 
@@ -104,7 +123,7 @@ const POSITIVE_FIELDS = ['maxSampleAgeMs', 'lookaheadMs', 'burnWindowMs', 'initi
 export function validateAdaptiveConfig(raw) {
   if (raw == null) return {};
   if (typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('adaptiveDistribution must be an object of numeric fields');
+    throw new Error('adaptiveDistribution must be an object');
   }
   const shown = v => (typeof v === 'string' ? JSON.stringify(v) : String(v));
   const out = {};
@@ -112,7 +131,15 @@ export function validateAdaptiveConfig(raw) {
     if (!Object.hasOwn(ADAPTIVE_DEFAULTS, field)) {
       throw new Error(`adaptiveDistribution.${field} is not a setting (known fields: ${Object.keys(ADAPTIVE_DEFAULTS).join(', ')})`);
     }
-    if (typeof value !== 'number' || !Number.isFinite(value)) {
+    if (field === 'scoring') {
+      if (!SCORING_MODES.includes(value)) {
+        throw new Error(`adaptiveDistribution.scoring must be ${SCORING_MODES.map(m => `"${m}"`).join(' or ')}, got ${shown(value)}`);
+      }
+    } else if (field === 'pressureFiveHour') {
+      if (typeof value !== 'boolean') {
+        throw new Error(`adaptiveDistribution.pressureFiveHour must be true or false, got ${shown(value)}`);
+      }
+    } else if (typeof value !== 'number' || !Number.isFinite(value)) {
       throw new Error(`adaptiveDistribution.${field} must be a finite number, got ${shown(value)}`);
     }
     out[field] = value;
@@ -137,6 +164,32 @@ export function validateAdaptiveConfig(raw) {
 }
 
 /**
+ * How far below the level already seen a reading may sit and still be the
+ * same level. One window has two sources: the utilization headers on every
+ * response and the usage probe, each a whole percent, and they round apart,
+ * so while both arrive the level reads 0.95, 0.96, 0.95, 0.96 for as long as
+ * the true value sits between the two. Read literally, each step down is a
+ * reset and each step up is a percent spent: an account that moved four
+ * percent in an hour is priced at ten. One percent is the whole disagreement;
+ * the half on top is for the float it arrives as. A real reset smaller than
+ * this is not seen until the window passes the old level again, which costs
+ * at most this much of one window.
+ */
+export const READING_JITTER = 0.015;
+
+/**
+ * The level a reading stands for, given the level last held: the reading
+ * itself, except a dip within READING_JITTER, which is the other source
+ * rounding the same level down and holds the level where it was.
+ * @param {number} held
+ * @param {number} reading
+ * @returns {number}
+ */
+export function settleReading(held, reading) {
+  return reading < held && held - reading <= READING_JITTER ? held : reading;
+}
+
+/**
  * Learns how quickly each account is consuming each weekly window. Plan size
  * is deliberately not inferred here: AccountManager reads the subscription
  * tier supplied by the OAuth profile and uses quota headers only for current
@@ -147,6 +200,15 @@ export class BurnRateLearner {
     this.opts = { ...ADAPTIVE_DEFAULTS, ...opts };
     // "index:bucket" -> burn-rate observation state
     this.state = new Map();
+  }
+
+  /**
+   * Replace the settings, keeping what has been learned. The next reading is
+   * measured with the new ones.
+   * @param {object} [opts] validated `adaptiveDistribution` fields
+   */
+  configure(opts = {}) {
+    this.opts = { ...ADAPTIVE_DEFAULTS, ...opts };
   }
 
   _slot(index, bucket) {
@@ -185,6 +247,9 @@ export class BurnRateLearner {
     };
     if (lastU == null || lastAt == null) return rebaseline(true);
 
+    // The other source rounding the same level down is not a reset (see
+    // READING_JITTER): the level holds, and the reading counts as a flat one.
+    utilization = settleReading(lastU, utilization);
     const deltaU = utilization - lastU;
     const elapsed = now - lastAt;
     // A DROP is a window reset; a long gap means the tokens and the move are
@@ -316,6 +381,18 @@ export class ConcurrencyLearner {
     this.caps = new Map(); // index -> learned cap
   }
 
+  /**
+   * Replace the settings, keeping the learned caps. A cap outside a new
+   * [minConcCap, maxConcCap] is brought inside it at once, as restore() does.
+   * @param {object} [opts] validated `adaptiveDistribution` fields
+   */
+  configure(opts = {}) {
+    this.opts = { ...ADAPTIVE_DEFAULTS, ...opts };
+    for (const [index, cap] of this.caps) {
+      this.caps.set(index, clamp(cap, this.opts.minConcCap, this.opts.maxConcCap));
+    }
+  }
+
   cap(index) {
     return this.caps.get(index) ?? this.opts.initialConcCap;
   }
@@ -371,6 +448,18 @@ export class ConcurrencyLearner {
 }
 
 /**
+ * The share of a 5-hour window's usable room still free: 1 when it is untouched,
+ * 0 at or past `limit`, the point where the account leaves rotation.
+ *
+ * @param {number} use  the window's utilization
+ * @param {number} limit  the lower of the account's 5-hour cap and switch threshold
+ * @returns {number}
+ */
+export function fiveHourHeadroomFraction(use, limit) {
+  return limit > 0 ? clamp((limit - use) / limit, 0, 1) : 0;
+}
+
+/**
  * Score one candidate account. Higher wins. Returns the components too, so the
  * status surface and the tests can state WHY an account was chosen rather than
  * just that it was.
@@ -380,8 +469,24 @@ export class ConcurrencyLearner {
  *   weight or null),
  *   reserve (fraction), load (active sessions + in-flight), concCap,
  *   maxRemaining (the largest `remaining` among the candidates)
+ *   pressure (expiry pressure per second; read only when opts.scoring is
+ *   "pressure", which reads nothing else but load and fiveHourFactor)
+ *   fiveHourFactor (fiveHourHeadroomFraction, under "pressure" with
+ *   pressureFiveHour on; absent counts as 1)
  */
 export function scoreCandidate(c, opts = ADAPTIVE_DEFAULTS) {
+  // Pressure: the caller has priced the account's expiring quota (c.pressure),
+  // so the score is that over the load already there. Nothing else enters, and a
+  // pressure that is not a positive number scores 0, so a fleet nothing can be
+  // priced on falls through to the even walk like a fully reserved one.
+  if (opts.scoring === 'pressure') {
+    const { pressure: p, load, fiveHourFactor } = /** @type {{ pressure?: number, load: number, fiveHourFactor?: number }} */ (c);
+    const pressure = p != null && p > 0 && Number.isFinite(p) ? p : 0;
+    const speed = 1 / (1 + Math.max(0, load));
+    const factor = fiveHourFactor != null && Number.isFinite(fiveHourFactor) ? fiveHourFactor : 1;
+    return { score: pressure * factor * speed, burn: 1, taper: 1, speed, head: pressure, remaining: pressure };
+  }
+
   // Fractional headroom to the point where this bucket rotates the account out.
   // An unknown utilization is treated as an empty window: an account nothing is
   // known about must not be picked FIRST under a rule that prefers the most

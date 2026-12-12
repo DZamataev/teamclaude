@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager, distributionMode } from '../src/account-manager.js';
-import { BurnRateLearner, ConcurrencyLearner, scoreCandidate, validateAdaptiveConfig, ADAPTIVE_DEFAULTS } from '../src/adaptive-distribution.js';
+import { BurnRateLearner, ConcurrencyLearner, scoreCandidate, validateAdaptiveConfig, ADAPTIVE_DEFAULTS, READING_JITTER, settleReading } from '../src/adaptive-distribution.js';
 
 const H = 3600_000;
 const OPUS = 'claude-opus-5';
@@ -526,6 +526,24 @@ test('adaptiveStats excludes subscriptions owned by another provider', () => {
   assert.equal(rows.find(r => r.name === 'codex').weight, 0);
 });
 
+test('adaptiveStats rows carry their provider, window and the Codex plan the account reports', () => {
+  const am = new AccountManager([
+    oauth('claude', { rateLimitTier: 'default_claude_ai' }),
+    oauth('codex', { provider: 'codex' }),
+  ], 0.98, { distributeSessions: 'adaptive' });
+  weekly(am, 0, 0.4);
+  weekly(am, 1, 0.5);
+  am.accounts[1].quota.planType = 'pro';
+  const rows = am.adaptiveStats();
+  const claude = rows.find(r => r.name === 'claude');
+  const codex = rows.find(r => r.name === 'codex');
+  assert.equal(claude.provider, 'anthropic');
+  assert.equal(claude.planType, null, 'an Anthropic row reports no Codex plan');
+  assert.equal(codex.provider, 'codex');
+  assert.equal(codex.window, 'unified7d', 'a Codex score comes from its account-wide weekly window');
+  assert.equal(codex.planType, 'pro');
+});
+
 test('adaptiveStats reports each provider against its own draw', () => {
   // A Codex subscription can only be spent by Codex, so it competes with the
   // other Codex accounts — not as a permanent bystander to the Anthropic draw.
@@ -885,4 +903,56 @@ test('restore clamps a future burn anchor to now so the window cannot be held op
   // A timestamp already in the past is left alone.
   l.restore(1, { unified7d: { burnRate: 1e-9, lastU: 0.5, lastAt: now - 1000, burnAnchorU: 0.5, burnAnchorAt: now - 1000 } }, now);
   assert.equal(l.state.get('1:unified7d').burnAnchorAt, now - 1000);
+});
+
+// ── two sources, one level ───────────────────────────────────
+//
+// One window is read twice: off the utilization headers of every response
+// and by the usage probe. Both are whole percents and they round apart, so
+// for as long as the true value sits between them the level alternates by a
+// percent. A step down in that alternation is not a reset.
+
+test('the headers and the probe a percent apart are one level: an account that spends nothing learns a rate of zero', () => {
+  const l = new BurnRateLearner();
+  const t0 = 1_000_000, MIN = 60_000;
+  // The probe reads the weekly window at 0.96 every five minutes; a response
+  // a minute after every other probe carries the headers, which read the
+  // same level as 0.95. Read as resets, each of those re-anchors the burn
+  // window a percent low and the next probes "spend" it: 6.7% an hour, on
+  // an idle account.
+  for (let i = 0; i < 12; i++) {
+    l.observeUtilization(0, 'unified7d', 0.96, t0 + i * 5 * MIN);
+    if (i % 2 === 0) l.observeUtilization(0, 'unified7d', 0.95, t0 + (i * 5 + 1) * MIN);
+  }
+  assert.equal(l.learnedRate(0, 'unified7d'), 0);
+});
+
+test('a climb read through both sources is learned at its own slope', () => {
+  const l = new BurnRateLearner();
+  const t0 = 1_000_000, MIN = 60_000;
+  // The window climbs a percent every five minutes; the headers trail the
+  // probe by a percent the whole way. The dips used to restart the burn
+  // window before it was ever wide enough to divide by, and nothing was
+  // learned at all.
+  for (let i = 0; i < 12; i++) {
+    l.observeUtilization(0, 'unified7d', 0.50 + i * 0.01, t0 + i * 5 * MIN);
+    l.observeUtilization(0, 'unified7d', 0.49 + i * 0.01, t0 + (i * 5 + 1) * MIN);
+  }
+  const perHour = l.learnedRate(0, 'unified7d') * H;
+  assert.ok(Math.abs(perHour - 0.12) < 1e-9, `${perHour} is not 12% an hour`);
+});
+
+test('a drop past the rounding step is still a reset, and the level settles on the higher of two readings a step apart', () => {
+  assert.equal(settleReading(0.96, 0.95), 0.96);
+  assert.equal(settleReading(0.96, 0.97), 0.97);
+  assert.equal(settleReading(0.96, 0.94), 0.94);
+  assert.ok(READING_JITTER > 0.01 && READING_JITTER < 0.02);
+  const l = new BurnRateLearner();
+  const t0 = 1_000_000, MIN = 60_000;
+  l.observeUtilization(0, 'unified7d', 0.90, t0);
+  l.observeUtilization(0, 'unified7d', 0.02, t0 + 4 * MIN);    // the window rolled over
+  l.observeUtilization(0, 'unified7d', 0.03, t0 + 9 * MIN);
+  // Measured from the reset, not across it: one percent in five minutes.
+  const perHour = l.learnedRate(0, 'unified7d') * H;
+  assert.ok(Math.abs(perHour - 0.12) < 1e-9, `${perHour} is not 12% an hour`);
 });

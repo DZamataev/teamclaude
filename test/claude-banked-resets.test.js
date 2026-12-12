@@ -10,12 +10,8 @@ import { resetCreditTag } from '../src/tui.js';
 // offer, read off the same zero-spend usage probe and drawn through the same
 // surfaces the Codex reset credits already use.
 
-// Anchored to the clock, not to a calendar date: this fixture rotted. Once the
-// grant's absolute `ends_at` passed, every reading built from it returned 0 and
-// three tests below went red on their own, months after they were written.
 const DAY = 24 * 60 * 60 * 1000;
-const NOW = Date.now();
-const at = /** @param {number} ms */ ms => new Date(ms).toISOString();
+const NOW = Date.parse('2026-10-04T00:00:00Z');
 
 // The `cedar_ember` block taken from /api/oauth/usage?cedar_ember=1 on a live
 // Max account (2026-10-04). Grant `id`s and `next_grant_id` are deliberately
@@ -30,8 +26,8 @@ const LIVE_BLOCK = {
     label: 'Claude Opus 5.5 launch: one usage-limit reset for Pro and Max',
     resets_total: 1,
     resets_left: 1,
-    starts_at: at(NOW - 12 * DAY),
-    ends_at: at(NOW + 18 * DAY),
+    starts_at: '2026-09-22T16:00:00+00:00',
+    ends_at: '2026-10-22T16:00:00+00:00',
     clears: ['five_hour', 'seven_day', 'seven_day_overage_included'],
     paused: false,
     usable_now: true,
@@ -41,20 +37,20 @@ const LIVE_BLOCK = {
     arm: null,
   }],
   next_grant_id: 'next-grant-handle',
-  weekly_resets_at: at(NOW + 12 * 60 * 60 * 1000),
+  weekly_resets_at: '2026-10-04T12:00:00+00:00',
   cooldown_until: null,
 };
-const ENDS = NOW + 18 * DAY;
+const ENDS = Date.parse('2026-10-22T16:00:00+00:00');
 const grant = over => ({ ...LIVE_BLOCK.grants[0], ...over });
 
 // ── reading the block ───────────────────────────────────────────────────────
 
 test('the live payload reads as one reset, spendable now, with its expiry', () => {
-  assert.deepEqual(bankedResets(LIVE_BLOCK, NOW), { available: 1, applicable: 1, expiresAt: ENDS });
+  assert.deepEqual(bankedResets(LIVE_BLOCK, NOW), { available: 1, applicable: 1, expiresAt: ENDS, fable: 0, fableExpiresAt: null });
 });
 
 test('the probe payload carries the reading beside the quota buckets', () => {
-  const u = normalizeUsagePayload({ five_hour: { utilization: 0 }, seven_day: { utilization: 100 }, cedar_ember: LIVE_BLOCK });
+  const u = normalizeUsagePayload({ five_hour: { utilization: 0 }, seven_day: { utilization: 100 }, cedar_ember: LIVE_BLOCK }, NOW);
   assert.equal(u.sevenDay.utilization, 1);
   assert.equal(u.resetCredits.available, 1);
 });
@@ -76,9 +72,9 @@ test('a block that says nothing usable is no reading, not zero', () => {
 });
 
 test('an eligible block with no live grant is a real zero', () => {
-  assert.deepEqual(bankedResets({ ...LIVE_BLOCK, grants: [] }, NOW), { available: 0, applicable: 0, expiresAt: null });
+  assert.deepEqual(bankedResets({ ...LIVE_BLOCK, grants: [] }, NOW), { available: 0, applicable: 0, expiresAt: null, fable: 0, fableExpiresAt: null });
   assert.deepEqual(bankedResets({ ...LIVE_BLOCK, grants: [grant({ resets_left: 0 })] }, NOW),
-    { available: 0, applicable: 0, expiresAt: null });
+    { available: 0, applicable: 0, expiresAt: null, fable: 0, fableExpiresAt: null });
 });
 
 test('an expired grant is not counted', () => {
@@ -88,15 +84,15 @@ test('an expired grant is not counted', () => {
 
 test('a grant held but not spendable yet counts as held, not applicable', () => {
   assert.deepEqual(bankedResets({ ...LIVE_BLOCK, grants: [grant({ usable_now: false })] }, NOW),
-    { available: 1, applicable: 0, expiresAt: ENDS });
+    { available: 1, applicable: 0, expiresAt: ENDS, fable: 0, fableExpiresAt: null });
   assert.deepEqual(bankedResets({ ...LIVE_BLOCK, grants: [grant({ paused: true })] }, NOW),
-    { available: 1, applicable: 0, expiresAt: ENDS });
+    { available: 1, applicable: 0, expiresAt: ENDS, fable: 0, fableExpiresAt: null });
 });
 
 test('several grants sum, and the soonest expiry is the one reported', () => {
-  const sooner = at(NOW + 6 * DAY);
+  const sooner = '2026-10-10T00:00:00+00:00';
   const r = bankedResets({ ...LIVE_BLOCK, grants: [grant({}), grant({ ends_at: sooner, usable_now: false })] }, NOW);
-  assert.deepEqual(r, { available: 2, applicable: 1, expiresAt: Date.parse(sooner) });
+  assert.deepEqual(r, { available: 2, applicable: 1, expiresAt: Date.parse(sooner), fable: 0, fableExpiresAt: null });
 });
 
 test('malformed or hostile counts cannot reach the display rows', () => {
@@ -117,7 +113,7 @@ test('the probe asks for the block as a client the endpoint answers', async () =
     calls.push({ url, init });
     return { ok: true, json: async () => ({ cedar_ember: LIVE_BLOCK }) };
   };
-  const u = await fetchUsage('tok', null, { fetchImpl });
+  const u = await fetchUsage('tok', null, { fetchImpl, now: NOW });
   assert.equal(calls.length, 1);
   assert.match(calls[0].url, /\/api\/oauth\/usage\?cedar_ember=1$/);
   // Gated on the User-Agent alone: claude-cli >= 2.1.280 is eligible.
@@ -138,7 +134,7 @@ function manager() {
 
 test('a probe stores the reading stamped, and a silent payload leaves it alone', () => {
   const am = manager();
-  am.applyUsageData(0, normalizeUsagePayload({ cedar_ember: LIVE_BLOCK }));
+  am.applyUsageData(0, normalizeUsagePayload({ cedar_ember: LIVE_BLOCK }, NOW));
   const held = am.accounts[0].quota.resetCredits;
   assert.equal(held.available, 1);
   assert.ok(Number.isFinite(held.seenAt));
@@ -146,7 +142,7 @@ test('a probe stores the reading stamped, and a silent payload leaves it alone',
   am.applyUsageData(0, normalizeUsagePayload({ five_hour: { utilization: 10 } }));
   assert.equal(am.accounts[0].quota.resetCredits, held);
 
-  am.applyUsageData(0, normalizeUsagePayload({ cedar_ember: { ...LIVE_BLOCK, grants: [] } }));
+  am.applyUsageData(0, normalizeUsagePayload({ cedar_ember: { ...LIVE_BLOCK, grants: [] } }, NOW));
   assert.equal(am.accounts[0].quota.resetCredits.available, 0);
 });
 
@@ -179,4 +175,105 @@ test('a Codex reading without an expiry reads as it did before', () => {
   assert.equal(/expires/.test(resetCreditLine({ quota: codex }, paint, NOW)), false);
   assert.ok(accountBadges({ name: 'a', provider: 'codex', quota: codex }, 'a', null, NOW)
     .some(b => b.text === '2 reset credits'));
+});
+
+// ── Fable resets ────────────────────────────────────────────────────────────
+
+// The grant shape the Fable 5.2 launch added (read live 2026-11-10, ids
+// dropped): it clears the Fable weekly only, not the shared windows.
+const FABLE_GRANT = {
+  label: 'New model launch: one Fable reset for Max, Team Premium and Enterprise Premium',
+  resets_total: 1,
+  resets_left: 1,
+  starts_at: '2026-11-09T18:00:00+00:00',
+  ends_at: '2027-03-09T07:59:00+00:00',
+  clears: ['seven_day_overage_included'],
+  paused: false,
+  usable_now: true,
+  use_requires_limit: false,
+  percent_used: { seven_day_overage_included: 16, seven_day: 98 },
+  blocking: [],
+  arm: null,
+  type: 'full',
+  unavailable_reason: null,
+  gives_back_weekly: true,
+};
+
+test('a Fable reset is counted apart from one that clears the shared windows', () => {
+  const r = bankedResets({ ...LIVE_BLOCK, grants: [grant({}), FABLE_GRANT, { ...FABLE_GRANT, label: 'one more' }] }, NOW);
+  assert.equal(r.available, 3);
+  assert.equal(r.fable, 2);
+  // A grant that clears the Fable weekly AND the shared weekly is a general one.
+  assert.equal(bankedResets(LIVE_BLOCK, NOW).fable, 0);
+  // A Team Premium seat's Fable reset also clears the 5-hour window (read live
+  // 2026-11-10); it gives back no shared weekly, so it is still a Fable reset.
+  const team = { ...FABLE_GRANT, clears: ['five_hour', 'seven_day_overage_included'] };
+  assert.equal(bankedResets({ ...LIVE_BLOCK, grants: [team] }, NOW).fable, 1);
+  assert.equal(bankedResets({ ...LIVE_BLOCK, grants: [grant({ clears: 'seven_day_overage_included' })] }, NOW).fable, 0);
+});
+
+test('every surface names Fable resets as such', () => {
+  const fableOnly = quota({ available: 3, applicable: 3, fable: 3 });
+  const mixed = quota({ available: 3, applicable: 3, fable: 2 });
+  assert.equal(resetCreditTag(fableOnly, NOW), 'FR3');
+  assert.equal(resetCreditTag(mixed, NOW), 'RC1 FR2');
+  assert.match(resetCreditLine({ quota: fableOnly }, paint, NOW), /Reset\s+3 Fable resets — expires 19d/);
+  assert.match(resetCreditLine({ quota: mixed }, paint, NOW), /1 free rate-limit reset credit, 2 Fable resets/);
+  const badges = accountBadges({ name: 'a', provider: 'anthropic', quota: mixed }, 'a', null, NOW);
+  assert.ok(badges.some(b => /^1 reset credit, 2 Fable resets · expires /.test(b.text)));
+  // A count that claims more Fable resets than are held cannot go negative.
+  assert.equal(resetCreditTag(quota({ available: 1, fable: 5 }), NOW), 'FR1');
+  // Gone with the reading, like the rest.
+  assert.equal(resetCreditTag(quota({ fable: 1, expiresAt: NOW - 1 }), NOW), '');
+});
+
+// ── expiry by kind ──────────────────────────────────────────────────────────
+
+// The October general resets and the November Fable resets lapse months apart
+// (Dec 10 and Mar 9 on the live pool, 2026-11-18). One soonest date for both
+// said the Fable ones would go with the general one, and dropped them with it.
+
+test('each kind keeps the soonest expiry of its own grants', () => {
+  const general = grant({});
+  const fableEnds = Date.parse(FABLE_GRANT.ends_at);
+  const mixed = bankedResets({ ...LIVE_BLOCK, grants: [FABLE_GRANT, general] }, NOW);
+  assert.equal(mixed.expiresAt, ENDS);
+  assert.equal(mixed.fableExpiresAt, fableEnds);
+  const fableOnly = bankedResets({ ...LIVE_BLOCK, grants: [FABLE_GRANT] }, NOW);
+  assert.equal(fableOnly.expiresAt, null);
+  assert.equal(fableOnly.fableExpiresAt, fableEnds);
+  assert.equal(bankedResets(LIVE_BLOCK, NOW).fableExpiresAt, null);
+});
+
+test('a reading with both kinds dates each one on every surface', () => {
+  const both = quota({ available: 3, applicable: 3, fable: 2, expiresAt: NOW + 22 * DAY, fableExpiresAt: NOW + 111 * DAY });
+  assert.equal(resetCreditTag(both, NOW), 'RC1 FR2');
+  assert.match(resetCreditLine({ quota: both }, paint, NOW),
+    /Reset\s+1 free rate-limit reset credit \(expires 22d\), 2 Fable resets \(expires 111d\) — as of /);
+  const badges = accountBadges({ name: 'a', provider: 'anthropic', quota: both }, 'a', null, NOW);
+  assert.ok(badges.some(b => /^1 reset credit · expires [^,]+, 2 Fable resets · expires \S/.test(b.text)));
+});
+
+test('one kind lapsing leaves the other on every surface', () => {
+  const generalGone = quota({ available: 3, applicable: 3, fable: 2, expiresAt: NOW - 1, fableExpiresAt: NOW + 111 * DAY });
+  assert.equal(resetCreditTag(generalGone, NOW), 'FR2');
+  assert.match(resetCreditLine({ quota: generalGone }, paint, NOW), /Reset\s+2 Fable resets — expires 111d/);
+  assert.ok(accountBadges({ name: 'a', provider: 'anthropic', quota: generalGone }, 'a', null, NOW)
+    .some(b => /^2 Fable resets · expires /.test(b.text)));
+
+  const fableGone = quota({ available: 3, applicable: 3, fable: 2, expiresAt: NOW + 22 * DAY, fableExpiresAt: NOW - 1 });
+  assert.equal(resetCreditTag(fableGone, NOW), 'RC1');
+  assert.match(resetCreditLine({ quota: fableGone }, paint, NOW), /Reset\s+1 free rate-limit reset credit — expires 22d/);
+
+  const allGone = quota({ available: 3, fable: 2, expiresAt: NOW - 1, fableExpiresAt: NOW - 1 });
+  assert.equal(resetCreditTag(allGone, NOW), '');
+  assert.equal(resetCreditLine({ quota: allGone }, paint, NOW), null);
+});
+
+test('a Fable-only reading dates its resets by the Fable expiry', () => {
+  const fableOnly = quota({ available: 2, applicable: 2, fable: 2, expiresAt: null, fableExpiresAt: NOW + 111 * DAY });
+  assert.equal(resetCreditTag(fableOnly, NOW), 'FR2');
+  assert.match(resetCreditLine({ quota: fableOnly }, paint, NOW), /Reset\s+2 Fable resets — expires 111d/);
+  assert.ok(accountBadges({ name: 'a', provider: 'anthropic', quota: fableOnly }, 'a', null, NOW)
+    .some(b => /^2 Fable resets · expires /.test(b.text)));
 });

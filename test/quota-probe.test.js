@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { normalizeUsageBucket, findScopedWeeklyLimit, normalizeUsagePayload } from '../src/oauth.js';
 import { AccountManager, isFableModel, parseRequestModel } from '../src/account-manager.js';
 import { Prober, MAX_PROBE_INTERVAL_MS, probeApplicable } from '../src/prober.js';
+import * as qt from '../test-helpers/quota-table.js';
 
 function oauth(name, extra = {}) {
   return { name, type: 'oauth', accessToken: 't-' + name, expiresAt: Date.now() + 3600_000, ...extra };
@@ -441,6 +442,38 @@ test('prober skips disabled accounts', async () => {
   assert.deepEqual(probed, ['t-b']);
 });
 
+// The operator can opt disabled accounts back in, and the prober reads the
+// switch off the shared config per cycle, so a toggle needs no reschedule.
+test('prober reads disabled accounts while probeDisabledAccounts is on', async () => {
+  const am = new AccountManager([oauth('a'), oauth('b')], 0.98);
+  am.setDisabled(0, true);
+  const config = { probeDisabledAccounts: true };
+  const probed = [];
+  const prober = new Prober(am, { intervalMs: 0, config, probeFn: async cred => { probed.push(cred); return {}; }, log: () => {} });
+  await prober.probeAll();
+  assert.deepEqual(probed.sort(), ['t-a', 't-b']);
+
+  config.probeDisabledAccounts = false;
+  probed.length = 0;
+  await prober.probeAll();
+  assert.deepEqual(probed, ['t-b']);
+});
+
+test('probeDisabledAccounts does not lift the skip for a rejected refresh token', async () => {
+  const am = new AccountManager(
+    [oauth('a', { refreshToken: 'rt-dead', expiresAt: Date.now() - 1000 })],
+    0.98,
+    { refreshFn: async () => { const e = new Error('invalid_grant'); e.status = 400; throw e; } },
+  );
+  am.setDisabled(0, true);
+  let probes = 0;
+  const prober = new Prober(am, { intervalMs: 0, config: { probeDisabledAccounts: true }, probeFn: async () => { probes++; return {}; }, log: () => {} });
+  await prober.probeAll();                 // the refresh is tried once and rejected
+  const probesAfterRejection = probes;
+  await prober.probeAll();
+  assert.equal(probes, probesAfterRejection);
+});
+
 test('prober skips an account holding a rejected refresh token, until a new one arrives', async () => {
   let refreshes = 0;
   const am = new AccountManager(
@@ -467,6 +500,34 @@ test('prober skips an account holding a rejected refresh token, until a new one 
   assert.equal(probes, probesAfterRejection + 1);
 });
 
+// A 403 page in front of the token endpoint is not its refusal: the token is
+// kept and its renewal held for a short while, from the probe too, including
+// the forced renewal after the usage read's 401. The hold is that token's: a
+// new one (a sign-in, an import) is renewed by the next probe.
+test('the probe leaves a kept token alone inside its hold, and renews a new one at once', async () => {
+  const sent = [];
+  const am = new AccountManager(
+    [oauth('a', { refreshToken: 'rt-kept', expiresAt: Date.now() - 1000 })],
+    0.98,
+    {
+      refreshFn: async (rt) => {
+        sent.push(rt);
+        if (rt === 'rt-kept') throw Object.assign(new Error('Token refresh failed (403): <html>Access denied</html>'), { status: 403, grantRefused: false });
+        return { accessToken: 'at-renewed', refreshToken: 'rt-renewed', expiresAt: Date.now() + 3600_000 };
+      },
+    },
+  );
+  const read = [];
+  const prober = new Prober(am, { intervalMs: 0, probeFn: async (credential) => { read.push(credential); return { status: 401 }; }, log: () => {} });
+  await prober.probeAll();
+  await prober.probeAll();
+  assert.deepEqual(sent, ['rt-kept'], 'one renewal, not one per probe and per 401');
+  am.updateAccountTokens(0, { accessToken: 'at-new', refreshToken: 'rt-new', expiresAt: Date.now() - 1000 });
+  await prober.probeAll();
+  assert.deepEqual(sent, ['rt-kept', 'rt-new']);
+  assert.equal(read.at(-1), 'at-renewed');
+});
+
 // setInterval coerces a delay above 2^31-1 ms to 1 ms, which would turn an
 // interval meant as "practically never" into a tight probing loop.
 test('prober clamps its interval so the timer cannot overflow', () => {
@@ -484,4 +545,44 @@ test('prober clamps its interval so the timer cannot overflow', () => {
   const huge = new Prober(am, { intervalMs: Number.MAX_SAFE_INTEGER, probeFn: async () => ({}), log: () => {} });
   assert.equal(huge.intervalMs, MAX_PROBE_INTERVAL_MS, 'the constructor clamps too');
   assert.equal(new Prober(am, { intervalMs: NaN, log: () => {} }).intervalMs, 0, 'a non-number is off');
+});
+
+// What one usage-probe payload stores. Session and weekly facts follow the
+// header path (docs/quota.md#accounts-without-a-5-hour-window); a family is
+// cleared only when an enumeration leaves it out
+// (docs/quota.md#revalidating-a-spent-family-bucket); every fresh weekly
+// reading, scoped ones included, feeds the burn-rate learner
+// (docs/routing.md#adaptive-distribution). Payloads go through
+// normalizeUsagePayload, as every caller's do, so a Fable reading arrives both
+// as its own field and in the scoped map.
+test('applyUsageData: payload in, stored fields out', (t) => {
+  const r5h = qt.NOW + 2 * qt.HOUR;
+  const r7d = qt.NOW + 3 * qt.DAY;
+  const at = (/** @type {number} */ ms) => new Date(ms).toISOString();
+  const scoped = (/** @type {string} */ name, /** @type {number|null} */ percent, /** @type {number|null} */ reset) =>
+    ({ kind: 'weekly_scoped', group: 'weekly', percent, resets_at: reset && at(reset), scope: { model: { display_name: name } } });
+  const spentFable = { unified7dFable: 0.99, unified7dFableReset: r7d, unified7dFableSeenAt: qt.NOW - 60_000 };
+  qt.quotaTable(t, {
+    config: qt.oauth,
+    read: (am, payload) => am.applyUsageData(0, normalizeUsagePayload(payload, qt.NOW)),
+    rows: [
+      { row: 'both windows', input: { five_hour: { utilization: 20, resets_at: at(r5h) }, seven_day: { utilization: 40, resets_at: at(r7d) } },
+        want: { unified5h: 0.2, unified5hReset: r5h, unified7d: 0.4, unified7dReset: r7d, weeklyWindowStated: true, sessionWindowStated: true } },
+      { row: 'a weekly reading with no reset keeps the stored reset', quota: { unified7dReset: r7d }, input: { seven_day: { utilization: 40, resets_at: null } },
+        want: { unified7d: 0.4, unified7dReset: r7d } },
+      { row: 'a 5-hour reading alone is a Team seat', input: { five_hour: { utilization: 20, resets_at: at(r5h) } },
+        want: { weeklyWindowStated: false } },
+      { row: 'a 5-hour reset with no utilization says nothing', quota: { weeklyWindowStated: true }, input: { five_hour: { utilization: null, resets_at: at(r5h) } },
+        want: { weeklyWindowStated: true } },
+      { row: 'a listed family with no reading keeps its spent reading', quota: spentFable,
+        input: { limits: [scoped('Fable', null, null)] },
+        want: spentFable },
+      { row: 'every fresh weekly reading reaches the learner',
+        input: { seven_day: { utilization: 40, resets_at: at(r7d) }, limits: [scoped('Fable', 50, r7d), scoped('Mythos', 30, r7d)] },
+        want: { learned: [['scoped:fable', 0.5], ['scoped:mythos', 0.3], ['unified7d', 0.4], ['unified7dFable', 0.5]] } },
+      { row: 'a gating session reading that is still reported is no session reset',
+        quota: { unified5h: 0.99, unified5hReset: r5h, sessionWindowStated: true }, input: { five_hour: { utilization: 99, resets_at: at(r5h) } },
+        want: { unified5h: 0.99, sessionReset: false } },
+    ],
+  });
 });

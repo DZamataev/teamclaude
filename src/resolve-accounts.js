@@ -1,3 +1,4 @@
+import { setRefreshTokenExpiry } from './refresh-token-expiry.js';
 import { importCredentials } from './oauth.js';
 import { importCodexCredentials, DEFAULT_CODEX_CREDENTIALS_PATH } from './codex-auth.js';
 import { providerOf } from './provider.js';
@@ -17,6 +18,13 @@ import { providerOf } from './provider.js';
 export async function resolveAccounts(config) {
   const accounts = [];
   for (const acct of config.accounts) {
+    // Served by the managed local oxinfer instance (local-ai.js), whose key is
+    // made per launch: the entry carries no credential of its own, and is an
+    // API-key account to everything that asks.
+    if (acct.localAI === true) {
+      accounts.push(acct.type === 'apikey' ? acct : { ...acct, type: 'apikey' });
+      continue;
+    }
     if (acct.type === 'oauth') {
       // A Codex account defaults to the Codex CLI's own credentials file, so
       // `{ "name": "...", "type": "oauth", "provider": "codex" }` is enough to
@@ -37,7 +45,12 @@ export async function resolveAccounts(config) {
             console.error(`No token in ${from} for "${acct.name}", skipping`);
             continue;
           }
-          accounts.push({ ...acct, ...creds });
+          // The file's tokens win, so the date is the file's too: one the
+          // entry kept from an earlier token says nothing about these.
+          /** @type {any} */
+          const row = { ...acct, ...creds };
+          setRefreshTokenExpiry(row, /** @type {Record<string, any>} */ (creds).refreshTokenExpiresAt);
+          accounts.push(row);
           console.log(`Imported "${acct.name}" from ${from}`);
         } catch (/** @type {any} */ err) {
           console.error(`Failed to import "${acct.name}": ${err.message}`);

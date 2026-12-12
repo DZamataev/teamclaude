@@ -5,9 +5,11 @@
 // Node's global fetch can't use a CONNECT proxy without `undici` (a dependency —
 // and "zero dependencies" is a project feature), so when sx is enabled we issue
 // the request with `https.request` over a tunneled TLS socket and return a small
-// object exposing exactly the fetch-Response surface src/server.js relies on:
-// `status`, `headers.get()/.entries()`, `text()`, `arrayBuffer()`, and `body`
+// object exposing the fetch-Response surface its callers rely on: `status`,
+// `headers.get()/.entries()`, `json()`, `text()`, `arrayBuffer()`, and `body`
 // (a web ReadableStream, so streamResponse()'s getReader()/cancel() is untouched).
+// src/server.js reads only `body`, never a whole-body method, so that it can
+// bound what it holds (see holdBody there).
 
 import http from 'node:http';
 import https from 'node:https';
@@ -112,15 +114,22 @@ const USE_GLOBAL_FETCH = /^(1|true|yes|on)$/i.test(envVar('UPSTREAM_GLOBAL_FETCH
 // operator's fleet-wide override), then the caller's default, then this one.
 export const DEFAULT_HEADERS_TIMEOUT_MS = 120_000;
 
+// The longest delay setTimeout keeps: it holds the delay in a signed 32-bit
+// integer and fires one past it after 1 ms, so an operator's setting meant as
+// "practically never" cut every wait for a head at about 1 ms. A larger
+// setting is read as this (about 24.8 days), as server.js reads the body-idle
+// deadline.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 /**
  * @param {number|null|undefined} perCall
  * @param {number|null|undefined} [fallbackMs]
  * @returns {number}
  */
-function resolveHeadersTimeout(perCall, fallbackMs) {
+export function resolveHeadersTimeout(perCall, fallbackMs) {
   if (perCall != null) return perCall;
   const env = Number(envVar('UPSTREAM_HEADERS_TIMEOUT_MS'));
-  return env > 0 ? env : positiveInt(fallbackMs, DEFAULT_HEADERS_TIMEOUT_MS);
+  return env > 0 ? Math.min(env, MAX_TIMER_MS) : positiveInt(fallbackMs, DEFAULT_HEADERS_TIMEOUT_MS);
 }
 
 function headersTimeoutError(ms) {
@@ -141,11 +150,18 @@ function headersTimeoutError(ms) {
 // attempt — including a post-429 retry — goes through that account's proxy.
 /** @param {Record<string, any>} [opts] */
 export function upstreamFetch(url, opts = {}, sx = null, useProxy = false) {
-  const { headersTimeoutMs, defaultHeadersTimeoutMs, queueTimeoutMs, routing, ...fetchOpts } = opts;
+  const { headersTimeoutMs, defaultHeadersTimeoutMs, queueTimeoutMs, routing, direct, ...fetchOpts } = opts;
   const timeoutMs = resolveHeadersTimeout(headersTimeoutMs, defaultHeadersTimeoutMs);
   // The admission wait is a per-call option of the node:http paths only; the
   // global-fetch escape hatch is not gated (it has no socket pool to protect).
   const nodeOpts = queueTimeoutMs == null ? fetchOpts : { ...fetchOpts, queueTimeoutMs };
+  // `direct`: a process on this machine (the local-AI instance), reached on
+  // loopback and never through sx, an account's routing proxy or the fleet's
+  // upstream proxy, any of which would carry its key off the machine.
+  if (direct) {
+    const u = new URL(url);
+    return nodeRequest(u, nodeOpts, timeoutMs, { transport: u.protocol === 'http:' ? http : https, agent: u.protocol === 'http:' ? httpAgent : httpsAgent });
+  }
   if (routing) return pooledFetch(url, { ...nodeOpts, routing }, timeoutMs);
   if (sx && useProxy && sx.isProvisioned()) return proxiedFetch(url, nodeOpts, sx, timeoutMs);
   // The global-fetch escape hatch cannot speak CONNECT (that is why the tunnel
@@ -334,7 +350,7 @@ function sendNodeRequest(u, opts, timeoutMs, { transport, agent }, release) {
 // fires after 'end'), which crashes the process. The `closed` guard makes close
 // idempotent; backpressure via pause/resume so a slow consumer doesn't buffer the
 // whole (possibly minutes-long) stream in memory.
-function nodeToWeb(res) {
+export function nodeToWeb(res) {
   let closed = false;
   const close = (controller) => {
     if (closed) return;

@@ -77,9 +77,17 @@ export function resolveExec({
  * proxy spawns inherits nothing. Built from the directories that actually
  * matter rather than copying the interactive shell's PATH, which is full of
  * per-session entries that mean nothing to a daemon.
+ *
+ * `~/.local/bin` is the native Claude Code install location. Keep-warm spawns
+ * `claude` by name, and a login shell only has that directory because the
+ * shell rc adds it. Include it when it exists so a freshly installed service
+ * can find the binary. An agent installed before this still works: the warmer
+ * checks the same directory itself at spawn time.
  */
-export function servicePath({ node, entry }) {
+export function servicePath({ node, entry, home = homedir(), exists = existsSync }) {
   const dirs = [dirname(node), dirname(entry), '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+  const localBin = home ? join(home, '.local', 'bin') : '';
+  if (localBin && exists(localBin)) dirs.push(localBin);
   return [...new Set(dirs.filter(Boolean))].join(':');
 }
 
@@ -198,14 +206,35 @@ async function refuseDeploymentOwned(file) {
   }
 }
 
+// launchd lets go of a booted-out agent on its own schedule: `bootout` can
+// return while the old process is still exiting, and a `bootstrap` sent before
+// launchd is done with the label fails with "Bootstrap failed: 5: Input/output
+// error". By then the old agent is gone and the new one never loaded, so the
+// reinstall stopped the proxy instead of restarting it. The install therefore
+// waits until `launchctl print` no longer finds the label, and retries a
+// bootstrap that still answers EIO.
+//
+// The wait ends as soon as the label is gone, so its cap only matters when it
+// is not. The default shutdown saves its quota state and exits within a 2 s
+// grace. A proxy draining under proxy.drainTimeoutSeconds can take longer,
+// until launchd sends SIGKILL after its ExitTimeOut: 20 s by default in the
+// launchd.plist(5) of Apple's open-source launchd, "system-defined" in the
+// current man page. 30 s outlasts that.
+export const LAUNCHD_UNLOAD_WAIT_MS = 30_000;
+const LAUNCHD_UNLOAD_POLL_MS = 250;
+// launchctl exits with the errno it reports, so EIO is exit status 5.
+const BOOTSTRAP_EIO = 5;
+const BOOTSTRAP_RETRY_PAUSES_MS = [1000, 2000];
+
 export async function installService({
   kind = serviceKind(), home = homedir(), platform = process.platform,
   exec = resolveExec(), run = runCommand, configPath = null, log = console.log,
   xdgConfig = process.env.XDG_CONFIG_HOME,
+  sleep = (/** @type {number} */ ms) => new Promise((resolve) => { setTimeout(resolve, ms); }), now = Date.now,
 } = {}) {
   if (!kind) return { ok: false, error: `No service integration for ${platform}` };
   const logFile = logPath(home, platform);
-  const path = servicePath(exec);
+  const path = servicePath({ ...exec, home });
 
   if (kind === 'launchd') {
     const plist = launchAgentPath(home);
@@ -217,8 +246,31 @@ export async function installService({
     // Replace any previous registration first: bootstrap fails outright when the
     // label is already loaded, and an install that reports success while the old
     // definition keeps running is worse than a loud failure.
-    run('launchctl', ['bootout', `${guiDomain()}/${LABEL}`]);
-    const boot = run('launchctl', ['bootstrap', guiDomain(), plist]);
+    const target = `${guiDomain()}/${LABEL}`;
+    run('launchctl', ['bootout', target]);
+    // Then wait for launchd to let go of it (see LAUNCHD_UNLOAD_WAIT_MS). A
+    // nonzero `print` is what serviceStatus reports as "not loaded"; on a fresh
+    // install it is the first answer, so nothing waits.
+    const deadline = now() + LAUNCHD_UNLOAD_WAIT_MS;
+    while (run('launchctl', ['print', target]).code === 0 && now() < deadline) {
+      await sleep(LAUNCHD_UNLOAD_POLL_MS);
+    }
+    let boot = run('launchctl', ['bootstrap', guiDomain(), plist]);
+    for (const pause of BOOTSTRAP_RETRY_PAUSES_MS) {
+      if (boot.code !== BOOTSTRAP_EIO) break;
+      await sleep(pause);
+      boot = run('launchctl', ['bootstrap', guiDomain(), plist]);
+    }
+    if (boot.code === BOOTSTRAP_EIO) {
+      // The first line is the error; launchctl's hint under it is about getting
+      // richer errors as root, not a way out. Say what is.
+      const said = boot.stderr.trim().split('\n')[0] || 'launchctl bootstrap exited 5 (EIO)';
+      return {
+        ok: false, file: plist,
+        error: `${said} (tried ${BOOTSTRAP_RETRY_PAUSES_MS.length + 1} times). launchd may still be removing the previous service; `
+          + 'once `teamclaude service status` reads "not loaded", run `teamclaude service install` again',
+      };
+    }
     if (boot.code !== 0) return { ok: false, error: boot.stderr.trim() || `launchctl bootstrap exited ${boot.code}`, file: plist };
     log(`[TeamClaude] Service installed: ${plist}`);
     log(`[TeamClaude] Logs: ${logFile}`);
@@ -231,8 +283,14 @@ export async function installService({
   await mkdir(dirname(unit), { recursive: true });
   await writeFile(unit, renderSystemdUnit({ ...exec, path, configPath }), { mode: 0o644 });
   run('systemctl', ['--user', 'daemon-reload']);
-  const enable = run('systemctl', ['--user', 'enable', '--now', UNIT_NAME]);
+  const enable = run('systemctl', ['--user', 'enable', UNIT_NAME]);
   if (enable.code !== 0) return { ok: false, error: enable.stderr.trim() || `systemctl exited ${enable.code}`, file: unit };
+  // Restart, not `enable --now`: that only starts the unit, and starting a
+  // unit that is already running does nothing, so a reinstall left the old
+  // process on the old ExecStart and Environment while reporting success, the
+  // case the bootout above exists to avoid. `restart` starts a stopped unit too.
+  const restart = run('systemctl', ['--user', 'restart', UNIT_NAME]);
+  if (restart.code !== 0) return { ok: false, error: restart.stderr.trim() || `systemctl restart exited ${restart.code}`, file: unit };
   log(`[TeamClaude] Service installed: ${unit}`);
   log('[TeamClaude] Logs: journalctl --user --unit teamclaude.service --follow');
   // Without lingering the unit dies with the last login session, which is not
@@ -285,7 +343,7 @@ export async function serviceStatus({
 /** The unit file contents, for `service print` — inspect before installing. */
 export function renderService({ kind = serviceKind(), home = homedir(), platform = process.platform, exec = resolveExec(), configPath = null } = {}) {
   if (!kind) return null;
-  const path = servicePath(exec);
+  const path = servicePath({ ...exec, home });
   return kind === 'launchd'
     ? renderLaunchAgent({ ...exec, log: logPath(home, platform), path, configPath })
     : renderSystemdUnit({ ...exec, path, configPath });

@@ -1,24 +1,65 @@
-import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, formatMoney } from './oauth.js';
+import { performance } from 'node:perf_hooks';
+import { createHash } from 'node:crypto';
+import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, formatMoney } from './oauth.js';
 import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider } from './provider.js';
 import { refreshCodexToken } from './codex-auth.js';
 import { parseCodexQuota, parseCodexPlanType, parseCodexActiveLimit } from './codex-quota.js';
-import { sameIdentity } from './identity.js';
-import { weeklyBucketForModel, modelGlobMatches, modelFamily, gatingUtilization, resolveMaxUsage, spendCapReached, resolveSwitchThreshold, sanitizeSwitchThreshold, WEEKLY_BUCKET_KEYS } from './model.js';
+import { sameIdentity, sameOrg, distinctAccounts } from './identity.js';
+import { weeklyBucketForModel, familyLabel, modelGlobMatches, modelFamily, gatingUtilization, resolveMaxUsage, spendCapReached, resolveSwitchThreshold, sanitizeSwitchThreshold, WEEKLY_BUCKET_KEYS } from './model.js';
 import { SessionTracker } from './session-tracker.js';
+import { SessionPins, MAX_SESSION_PINS } from './session-pins.js';
+import { normalizeSessionAdvice, decideAdvice } from './session-advice.js';
+import { CompactAsks } from './compact-before-switch.js';
 import { buildQuotaSummary, quotaTier } from './quota-summary.js';
 import { ROLLOVER_MIN_JUMP_MS, remapHeld, findHeld, dropHeld, newObservation } from './rollover.js';
-import { decideBand, pressureOf, pressureRank, assertNever } from './band-decision.js';
-import { BurnRateLearner, ConcurrencyLearner, scoreCandidate } from './adaptive-distribution.js';
+import { decideBand, pressureOf, pressureRank, assertNever, WEEKLY_WINDOW_SECONDS } from './band-decision.js';
+import { BurnRateLearner, ConcurrencyLearner, fiveHourHeadroomFraction, scoreCandidate } from './adaptive-distribution.js';
 import { OutsideSpendTracker, OUTSIDE_SPEND_STATES, OUTSIDE_SPEND_SETTLE_MS, outsideSpendKey } from './outside-spend.js';
 import { forecastWindow } from './forecast.js';
+import { forecastFleet, fleetTimeline, BUSIER_LOAD_FACTOR } from './fleet-forecast.js';
+import { QuotaSeries } from './quota-series.js';
 import { safeLine } from './safe-text.js';
+import { parseEndsAt } from './ends-at.js';
+import { isRefused } from './account-refusal.js';
+import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expiryAfterReplacement, loginCommandFor } from './refresh-token-expiry.js';
+import { isLongLived } from './long-lived.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
 import { isSelfProxy } from './upstream-proxy.js';
+import { stripsAdvisorTool } from './tool-sanitize.js';
 import { envVar } from './brand.js';
+import { accountCredit, cycleBounds, emptyCreditState, recordCreditUsage, rollCreditCycle, creditView, exportCreditState, restoreCreditState } from './api-credit.js';
 /** @typedef {import('./session-tracker.js').Observation} Observation */
+/** @typedef {import('./session-advice.js').SessionAdviceConfig} SessionAdviceConfig */
 
 // Re-exported for callers that import these model helpers from here.
 export { isFableModel, parseRequestModel, parseAdvisorModel } from './model.js';
+
+/**
+ * The `expiryRouting` config block as the router applies it. Enabling changes
+ * which accounts selection considers, so only a literal `true` turns it on and
+ * a hand-edited `"false"` reads as off. `tolerance` is not coerced, because an
+ * explicit 0 is a meaningful setting that clamps to 1, the strictest band.
+ * @param {unknown} cfg
+ * @returns {{ enabled: boolean, tolerance: number, preempt: boolean, reclaimHours: number, reclaimAcrossOrganizations: boolean }}
+ */
+export function resolveExpiryRouting(cfg) {
+  /** @type {Record<string, any>} */
+  const c = cfg && typeof cfg === 'object' ? cfg : {};
+  return {
+    enabled: c.enabled === true,
+    tolerance: typeof c.tolerance === 'number' && Number.isFinite(c.tolerance)
+      ? Math.max(1, c.tolerance)
+      : 1.5,
+    preempt: typeof c.preempt === 'boolean' ? c.preempt : true,
+    // The reclaim window (see _reclaimDestination). Read on every selection,
+    // so storing it is the whole of applying it. Anything but a positive
+    // finite number of hours is off.
+    reclaimHours: typeof c.reclaimHours === 'number' && Number.isFinite(c.reclaimHours) && c.reclaimHours > 0
+      ? c.reclaimHours
+      : 0,
+    reclaimAcrossOrganizations: c.reclaimAcrossOrganizations === true,
+  };
+}
 
 /**
  * Normalize the `distributeSessions` setting to a mode.
@@ -30,6 +71,9 @@ export { isFableModel, parseRequestModel, parseAdvisorModel } from './model.js';
  *   'adaptive'     → 'adaptive' spend the least-remaining window down first,
  *                               tapering at the threshold and backing off when
  *                               the account is busy (see adaptive-distribution.js)
+ *   'load'         → 'load'     spread new sessions by the requests each account
+ *                               served in the last LOAD_WINDOW_MS, even keys as
+ *                               tie-breaks (see SessionTracker.recentRequestsFor)
  * An unrecognised string is treated as 'even' rather than rejected: it is
  * plainly a request to distribute, and refusing to distribute at all would be
  * the worse reading of a typo. It is still said once, naming the value: an
@@ -43,10 +87,11 @@ export function distributionMode(setting) {
   if (typeof setting === 'string') {
     const value = setting.trim().toLowerCase();
     if (value === 'adaptive') return 'adaptive';
+    if (value === 'load') return 'load';
     if (['off', 'false', 'no', '0'].includes(value)) return 'off';
     if (!EVEN_SPELLINGS.includes(value) && !warnedDistributeValues.has(value)) {
       warnedDistributeValues.add(value);
-      console.warn(`[TeamClaude] distributeSessions: unrecognised value ${JSON.stringify(setting)}, distributing evenly (valid: true, false, "adaptive")`);
+      console.warn(`[TeamClaude] distributeSessions: unrecognised value ${JSON.stringify(setting)}, distributing evenly (valid: true, false, "adaptive", "load")`);
     }
     return 'even';
   }
@@ -64,13 +109,32 @@ const ADAPTIVE_STATS_CACHE_MS = 1000;
 // when the token turned over, short enough that a genuinely bad new token
 // recovers on the next request rather than staying stuck.
 const FORCED_REFRESH_FLOOR_MS = 10_000;
+// How long a token-endpoint 429 holds an account's refreshes when it carries no
+// Retry-After, and a kept 400/401/403 the renewal of the refresh token it
+// answered: long enough that the 401 and the retry of the same request do not
+// ask again, short enough that a renewal is not put off for long.
+const REFRESH_429_HOLD_MS = 30_000;
 // How many distinct models an account's recentModels table remembers.
 const MAX_RECENT_MODELS = 8;
 // An organization-level OAuth policy denial is not repaired by an immediate
 // retry. Keep the account out of automatic rotation long enough for other
 // members to serve, then re-admit it so an administrator's policy change is
-// discovered without a restart.
-const ENTITLEMENT_DENIAL_COOLDOWN_SECONDS = 5 * 60;
+// discovered without a restart. Indexed by how many denials came in a row, as
+// the 401 hold below is: an organization that keeps refusing is asked hourly.
+const ENTITLEMENT_DENIAL_COOLDOWNS_SECONDS = [5 * 60, 15 * 60, 60 * 60];
+// A billing refusal on a key with no `credit` setting says nothing about when
+// money returns: the operator may top up in a minute or never. Indexed by how
+// many refusals came in a row, so a key that briefly ran dry is asked again
+// soon and one that stays dry is asked a few times a day, not every 5 minutes.
+const BILLING_REJECTION_COOLDOWNS_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000, 3 * 60 * 60_000];
+// A key with a `credit` setting that billing refuses has spent the cycle's
+// credit, which comes back only when the cycle renews, so it is held to the
+// cycle's end. Not in the first two days of a cycle, though: the renewal day is
+// counted from 00:00 UTC, while Anthropic renews "shortly after your plan
+// payment is processed", so a refusal then may be a renewal that has not
+// landed yet, and holding for it would cost the whole new cycle. The back-off
+// above applies instead.
+const CREDIT_RENEWAL_GRACE_MS = 2 * 24 * 60 * 60_000;
 // An account whose OWN routing proxy cannot be reached is no use until the
 // proxy answers again, and asking costs up to the 30s connect budget per
 // request when the proxy is black-holed rather than refusing. Short, because
@@ -94,6 +158,26 @@ const MAX_CODEX_MODEL_BUCKETS = 32;
 // The model-to-limit map is keyed by the model the CLIENT asked for, so it
 // needs the same ceiling for the same reason.
 const MAX_CODEX_MODEL_LIMITS = 32;
+// A ChatGPT plan that does not serve a model refuses it with a 400 (see
+// markModelDenied). Same steps as the entitlement cooldown: a renewed plan is
+// noticed on the next re-check, and one that stays lapsed is asked hourly.
+const MODEL_DENIAL_COOLDOWNS_SECONDS = [5 * 60, 15 * 60, 60 * 60];
+// Also keyed by the model the client asked for.
+const MAX_MODEL_DENIALS = 32;
+// How long an account sits out a model family its plan wants usage credits for
+// (see markFamilyRefused). A plan that does not include the family will not
+// start to soon, so it is asked again once a day. A spent included allowance
+// is closer to a quota window, so it is asked again hourly. Either re-check
+// costs one refused request, which fails over to another account, and a
+// served request for the family ends the hold at once.
+export const FAMILY_REFUSAL_HOLD_SECONDS = { 'not-in-plan': 24 * 60 * 60, 'allowance-spent': 60 * 60 };
+// Bound the records for exact model ids outside the known families.
+const MAX_FAMILY_REFUSALS = 32;
+const REFUSABLE_FAMILIES = new Set(['fable', 'sonnet', 'opus', 'haiku', 'other']);
+
+// How much sooner another account's weekly reset must be before
+// `preferSoonestWeeklyReset` moves traffic to it (see _soonerResetPreemptor).
+const SOONER_RESET_MARGIN_MS = 60_000;
 
 // An `anthropic-ratelimit-*-reset` header (epoch seconds) as ms, or null when
 // it is not a positive finite number. Never NaN: see updateQuota.
@@ -101,6 +185,19 @@ function resetHeaderMs(value) {
   if (value == null || value === '') return null;
   const seconds = parseInt(value, 10);
   return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null;
+}
+
+// Whether a tokens or requests `limit` can be stored: a positive finite number.
+// It is the divisor of every standard-quota reading (1 - remaining / limit: the
+// cap, the switch threshold, probe ranking, status, the dashboard, the TUI). A
+// limit of 0 made that NaN or -Infinity, and every comparison against NaN is
+// false, so a tripped cap let go and the account never read as near its quota.
+// A negative one read as over 100% used. A digit string past the largest
+// double parses to Infinity: no double holds that number, and Infinity /
+// Infinity is NaN. quota-summary.js already reads a limit <= 0 as no reading.
+/** @param {unknown} value @returns {value is number} */
+function isPositiveLimit(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
 // An RFC 3339 reset header, stripped and bounded, or null when it does not
@@ -118,6 +215,18 @@ export const DEFAULT_SWITCH_THRESHOLD = 0.98;
 // Quota fields that survive a restart: utilization levels and their reset
 // windows, learned passively from upstream responses. Transient/derived state
 // (probing, requalify, rateLimitedUntil) is intentionally excluded.
+// The 'error' codes that are about the token, not the account: a token upstream
+// rejected never works again, so the rejection outlives a restart for as long
+// as the account still holds that token. A refusal about the account itself
+// (account-refusal.js) is not kept: upstream can lift it, and a restart asks again.
+const PERSISTED_ERROR_CODES = new Set(['credential_rejected', 'refresh_rejected']);
+
+// Which tokens an account holds, as a digest: the state file names the
+// rejected token without holding it.
+function tokenFingerprint(/** @type {Record<string, any>} */ account) {
+  return createHash('sha256').update(`${account.credential ?? ''}\0${account.refreshToken ?? ''}`).digest('hex').slice(0, 32);
+}
+
 const PERSISTED_QUOTA_FIELDS = [
   'unified5h', 'unified7d', 'unified7dSonnet', 'unified7dFable',
   'unified5hReset', 'unified7dReset', 'unified7dSonnetReset', 'unified7dFableReset',
@@ -133,16 +242,21 @@ const PERSISTED_QUOTA_FIELDS = [
   // until something next reads the usage endpoint — and the row that says so is the
   // only place an operator sees one at all.
   'resetCredits',
-  // Until when a Claude reset attempt on this account holds the whole Claude
-  // pool (claude-resets.js): a bare timestamp, so a restart minutes after a
-  // claim that may have landed does not spend a sibling's on top of it.
+  // Until when a Claude reset attempt holds the whole Claude pool
+  // (claude-resets.js): a bare timestamp, saved on every Claude account so a
+  // restart minutes after a claim that may have landed does not spend a
+  // sibling's on top of it, even when the claimed account was removed.
   'claudeResetHoldUntil',
-  // Whether the last Codex reading stated a 5-hour window at all (see
-  // _updateCodexQuota). A fact about the subscription's shape rather than a
-  // counter, so it holds across a restart: without it a restored Codex row
-  // would draw Ses/Wk until its first reading and then snap to one wide
-  // weekly bar — the startup flicker the TUI rule is written to avoid.
+  // Whether the last reading stated a 5-hour window at all (see
+  // noteSessionWindow), on a Codex or a Claude subscription. A fact about the
+  // subscription's shape rather than a counter, so it holds across a restart:
+  // without it a restored row would draw Ses/Wk until its first reading and
+  // then snap to one wide weekly bar — the startup flicker the TUI rule is
+  // written to avoid — and keep-warm would warm the account once for nothing.
   'sessionWindowStated',
+  // Same reason: a Team seat (no shared weekly window) would draw `Wk ?` until
+  // its first reading.
+  'weeklyWindowStated',
 ];
 
 // The family (Fable/Sonnet) weekly buckets and the field holding when each was
@@ -153,6 +267,17 @@ const FAMILY_WEEKLY_BUCKETS = [
   { key: 'unified7dFable', label: 'Fable', usageKey: 'sevenDayFable' },
   { key: 'unified7dSonnet', label: 'Sonnet', usageKey: 'sevenDaySonnet' },
 ];
+
+// How long a family reading at its account's `maxUsage` cap is kept when no
+// reset time is known for it: one weekly window (see _clearExpiredQuotas).
+const CAPPED_FAMILY_HOLD_MS = 7 * 24 * 3600_000;
+
+/**
+ * Whether a utilization reading proves headroom: known and under 1.0. Null is
+ * unknown, never zero (see gatingUtilization), so it fails.
+ * @param {number|null|undefined} v
+ */
+const underOne = v => v != null && v < 1;
 
 /**
  * The quota fields a Codex account only ever LEARNS — from a `/wham/usage`
@@ -167,11 +292,143 @@ const FAMILY_WEEKLY_BUCKETS = [
  *
  * @typedef {object} CodexLearnedQuota
  * @property {string} [planType]  the Codex subscription tier
- * @property {{available: number, applicable: number|null, seenAt: number, expiresAt?: number|null}} [resetCredits]  free rate-limit reset credits (Codex) or banked usage-limit resets (Claude) held, when that was last seen, and when the soonest one lapses where the provider says
+ * @property {{available: number, applicable: number|null, seenAt: number, expiresAt?: number|null, fable?: number, fableExpiresAt?: number|null}} [resetCredits]  free rate-limit reset credits (Codex) or banked usage-limit resets (Claude) held, when that was last seen, and when the soonest one lapses where the provider says (for Claude, the general and the Fable resets each dated apart)
  * @property {Record<string, {name: string, utilization: number, resetAt: number|null, seenAt: number}>} [codexModelBuckets]  model-scoped weekly buckets, keyed by slug
  * @property {Record<string, string>} [codexModelLimits]  which limit each model was last metered on, from `x-codex-active-limit`: a `codexModelBuckets` slug, or the name upstream gives the account-wide limit
- * @property {boolean} [sessionWindowStated]  whether the last reading that stated a window stated a 5-hour one; `false` says the subscription meters no session window
  */
+
+/**
+ * `fleetTimeline` in status: fleet-forecast.js's timeline with accounts keyed
+ * by name, and the outages of the busier scenario beside it.
+ *
+ * @typedef {object} FleetTimelineStatus
+ * @property {number} from
+ * @property {number} to
+ * @property {Record<string, import('./fleet-forecast.js').AccountState[]>} accounts
+ * @property {import('./fleet-forecast.js').Outage[]} outages
+ * @property {{ loadFactor: number, outages: import('./fleet-forecast.js').Outage[] }} busier
+ */
+
+/**
+ * One model a Codex account's ChatGPT plan refused (see markModelDenied).
+ *
+ * @typedef {object} ModelDenial
+ * @property {string} model  the model the refused request named, exactly as sent
+ * @property {number|null} until  the end of the cooldown; null once it lapsed
+ * @property {string|null} detail  upstream's own message, bounded
+ * @property {number} since  when the first denial in this run came
+ * @property {number} count  denials in a row
+ * @property {number} epoch  the modelDenialEpoch this denial was counted at
+ */
+
+/**
+ * A model family an account's plan answered with "usage credits are required"
+ * (see markFamilyRefused).
+ *
+ * @typedef {object} FamilyRefusal
+ * @property {string} family  modelFamily of the refused model
+ * @property {string|null} model  the refused model id
+ * @property {'not-in-plan'|'allowance-spent'} reason
+ * @property {string|null} detail  upstream's own message, bounded
+ * @property {number} since  when the first refusal in this run came
+ * @property {number} count  refusals in a row
+ * @property {number|null} until  the end of the hold; null once it lapsed
+ * @property {number} armedAt  when the current hold was armed
+ * @property {number} epoch  the familyRefusalEpoch at that time
+ */
+
+// A model name a denial may be stored under, kept exact: no case folding or
+// truncation, so no other string from a client's body can share a model's key.
+const MODEL_DENIAL_KEY = /^[A-Za-z0-9._:-]{1,64}$/;
+
+/**
+ * Family refusals read back from the state file, kept only where every field
+ * has the shape markFamilyRefused writes: the file is hand-editable, and a
+ * malformed entry must not bar a family.
+ * @param {unknown} saved
+ * @returns {Record<string, FamilyRefusal>}
+ */
+function restoreFamilyRefusals(saved) {
+  /** @type {Record<string, FamilyRefusal>} */
+  const out = Object.create(null);
+  if (!Array.isArray(saved)) return out;
+  for (const r of saved.slice(0, MAX_FAMILY_REFUSALS)) {
+    if (!r || typeof r !== 'object' || !REFUSABLE_FAMILIES.has(r.family)) continue;
+    if (r.reason !== 'not-in-plan' && r.reason !== 'allowance-spent') continue;
+    if (!Number.isFinite(r.since) || !Number.isSafeInteger(r.count) || r.count < 1) continue;
+    if (r.until != null && !Number.isFinite(r.until)) continue;
+    const model = typeof r.model === 'string' && r.model ? r.model : null;
+    const key = r.family === 'other' ? (model && modelFamily(model) === 'other' ? model : null) : r.family;
+    if (!key) continue;
+    out[key] = {
+      family: r.family,
+      model,
+      reason: r.reason,
+      detail: typeof r.detail === 'string' ? safeLine(r.detail, 200) || null : null,
+      // Never past the hold a refusal arms: an edited file cannot bar a family for longer.
+      until: r.until == null ? null : Math.min(r.until, Date.now() + FAMILY_REFUSAL_HOLD_SECONDS[/** @type {FamilyRefusal['reason']} */ (r.reason)] * 1000),
+      since: r.since,
+      count: r.count,
+      armedAt: Number.isFinite(r.armedAt) ? r.armedAt : r.since,
+      // The old process has no live requests to compare against.
+      epoch: 0,
+    };
+  }
+  return out;
+}
+
+/** The key a model's denial is stored under: the model exactly as the request
+ * named it, or '' when it is not a plain model name.
+ * @param {string} model */
+function modelDenialKey(model) {
+  return MODEL_DENIAL_KEY.test(model) ? model : '';
+}
+
+/**
+ * Record whether a reading says the subscription meters a session (5-hour)
+ * window at all: `true` when it stated one, `false` when it stated the weekly
+ * window and no 5-hour one beside it, and nothing when it stated neither (a
+ * catalog fetch, a Fable-only or reset-only header set, a failed probe).
+ *
+ * Kept apart from the reading itself: `unified5h` is nulled the moment its
+ * window expires (_clearExpiredQuotas), so a row keyed on the reading alone
+ * would swing between Ses/Wk and one wide weekly bar every five hours. Both
+ * providers have subscriptions that meter no session window — some Codex plans
+ * (see codex-quota.js) and Anthropic's Ultra plan once its 5-hour limit is
+ * lifted — and one rule serves all four paths so they cannot drift apart.
+ *
+ * `clear` is for a usage probe only. The probe reads every limit at once, so
+ * its word that there is no session window is what clears a reading left from
+ * before the plan changed, which would otherwise keep gating selection until
+ * its reset. One response's headers are weaker evidence of absence than the
+ * whole usage payload, so the header paths leave the reading alone.
+ *
+ * A stored `rejected` verdict goes with a reading cleared that way, unless
+ * `rejectionExplained` says a window still present (a spent weekly) accounts
+ * for it. The verdict describes the shared windows, and once the session one
+ * is gone nothing else would clear it before it went stale: the expiry sweep
+ * that drops it with an expiring reading has no reading left to expire.
+ *
+ * @param {{sessionWindowStated: boolean|null, unified5h: number|null, unified5hReset: number|null, unified5hSeenAt: number|null, unifiedStatus?: string|null, unifiedStatusSeenAt?: number|null}} q
+ * @param {{session: boolean, weekly: boolean, clear?: boolean, rejectionExplained?: boolean}} stated
+ */
+function noteSessionWindow(q, { session, weekly, clear = false, rejectionExplained = false }) {
+  if (session) {
+    q.sessionWindowStated = true;
+  } else if (weekly) {
+    q.sessionWindowStated = false;
+    if (clear) {
+      const hadReading = q.unified5h != null || q.unified5hReset != null;
+      q.unified5h = null;
+      q.unified5hReset = null;
+      q.unified5hSeenAt = null;
+      if (hadReading && q.unifiedStatus === 'rejected' && !rejectionExplained) {
+        q.unifiedStatus = null;
+        q.unifiedStatusSeenAt = null;
+      }
+    }
+  }
+}
 
 function emptyQuota() {
   return {
@@ -201,6 +458,10 @@ function emptyQuota() {
     unified7dSonnetSeenAt: null,
     unified7dFableSeenAt: null,
     unifiedStatus: null,        // allowed | allowed_warning | rejected
+    // false: the plan meters no shared weekly window (a Team seat).
+    weeklyWindowStated: /** @type {boolean|null} */ (null),
+    // false: the plan meters no session (5-hour) window (see noteSessionWindow).
+    sessionWindowStated: /** @type {boolean|null} */ (null),
     // Normalized reading from a third-party backend (see backend-quota.js).
     // { label, text, utilization, at, windows? } — nothing here knows which
     // provider. windows feeds the fiveHour/weeklyShared/monthly buckets of
@@ -244,6 +505,84 @@ export function accountSwitchThreshold(acct) {
     console.log(`[TeamClaude] Account "${safeLine(acct?.name, 64)}": ignoring ${safeLine(rejected.join(', '), 160)} — a switch threshold must be a number above 0 and at most 1 (0.98 means 98%)`);
   }
   return value;
+}
+
+/** @typedef {{ enabled: boolean, startConc: number, stepConc: number, stepMs: number, windowMs: number, pollMs: number }} StormRamp */
+
+// Storm control's defaults (see the constructor, where the ramp is built).
+/** @type {Readonly<StormRamp>} */
+const RAMP_DEFAULTS = Object.freeze({
+  enabled: true,
+  startConc: 1,       // concurrent requests allowed at the instant of a switch
+  stepConc: 1,        // cap increase per stepMs
+  stepMs: 250,        // → +stepConc every 250ms (default ramps ~4 req/s)
+  windowMs: 30_000,   // after this, pacing stops entirely (cap = Infinity)
+  pollMs: 50,         // how often a waiting request re-checks the cap
+});
+
+// pollMs is a timer delay, so it has to be whole milliseconds a timer keeps,
+// from a chosen floor: a smaller value is not raised to it but falls back to
+// the default, as any value the ramp cannot use does (so does one past the
+// ceiling below). Node waits no less than 1 ms, so a pollMs of 0 would be a
+// 1 ms loop; above that a waiting request re-checks about as often as asked
+// (an awaited loop over 200 ms measured 161 re-checks at 1 ms, 81 at 2 and 32
+// at 5). The floor of 5 holds each waiting request to some 200 re-checks a
+// second, and is the shortest poll the test suite has always run with.
+// admit() waits `pollMs * 4` during a pause, and a delay past 2147483647 ms
+// overflows to 1 ms with a warning each time.
+const POLL_MS_MIN = 5;
+const POLL_MS_MAX = Math.floor(2_147_483_647 / 4);
+
+/**
+ * The storm-control settings admit() will pace by: the config's `stormRamp`
+ * over the defaults, with every value that cannot be used dropped back to its
+ * default and one line telling the operator what was dropped.
+ *
+ * Nothing downstream refuses a bad value, it misbehaves quietly instead: a
+ * quoted "1" makes the cap a string, which reads "10", "11", "12" where it
+ * should read 1, 2, 3, so a herd lands ten at a time; a startConc and
+ * stepConc of 0 hold every request off a just-switched account for the whole
+ * window; a pollMs of 0 makes each waiting request a 1 ms timer loop, and one
+ * too large for a timer does the same with a warning per loop; and a window
+ * of 1e999 (JSON for Infinity) with a cap that never grows holds them for
+ * good, which breaks admit()'s promise that a request is always admitted
+ * eventually. Each number therefore has to be finite and above 0, pollMs a
+ * whole number from the floor POLL_MS_MIN to POLL_MS_MAX, and a field that is
+ * not a setting at all (a typo) is named rather than ignored. `enabled` is
+ * read for its truth, as it always was, so a 0, null or "" keeps storm
+ * control off, but a value that is not true or false is named.
+ * @param {unknown} raw
+ * @returns {StormRamp}
+ */
+export function stormRampSettings(raw) {
+  /** @type {StormRamp} */
+  const ramp = { ...RAMP_DEFAULTS };
+  if (raw == null) return ramp;
+  // As read from the config: a string quoted, an array or object as JSON.
+  const shown = (/** @type {unknown} */ v) => (typeof v === 'string' || (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v));
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    console.log(`[TeamClaude] stormRamp: ignoring ${safeLine(shown(raw), 40)} — it must be an object, such as {"enabled": false}; storm control keeps its defaults`);
+    return ramp;
+  }
+  const rejected = [];
+  let notBoolean = null;
+  for (const [field, value] of Object.entries(raw)) {
+    if (!Object.hasOwn(RAMP_DEFAULTS, field)) {
+      rejected.push(`${field} (not a setting)`);
+    } else if (field === 'enabled') {
+      ramp.enabled = !!value;
+      if (typeof value !== 'boolean') notBoolean = `enabled ${shown(value)} is not true or false, so it is read as ${ramp.enabled}`;
+    } else if (field === 'pollMs' ? Number.isInteger(value) && value >= POLL_MS_MIN && value <= POLL_MS_MAX : Number.isFinite(value) && value > 0) {
+      /** @type {Record<string, any>} */ (ramp)[field] = value;
+    } else {
+      rejected.push(`${field} ${shown(value)}`);
+    }
+  }
+  const said = [];
+  if (rejected.length) said.push(`ignoring ${rejected.join(', ')} — numbers must be finite and above 0, and pollMs whole milliseconds from ${POLL_MS_MIN} to ${POLL_MS_MAX}; the defaults stand in`);
+  if (notBoolean) said.push(notBoolean);
+  if (said.length) console.log(`[TeamClaude] stormRamp: ${safeLine(said.join('; '), 300)}`);
+  return ramp;
 }
 
 /**
@@ -297,6 +636,51 @@ export function accountRouting(acct, listener = null) {
   }
 }
 
+/**
+ * The moment an account stops being usable (accounts[].endsAt), as epoch
+ * milliseconds, or null. The entry may hold epoch ms or an ISO 8601 string and
+ * keeps whichever the operator wrote; this is the one place it becomes a
+ * number. A value that is not a time is dropped with one line saying so, and
+ * the account is then ranked on its weekly reset alone, as if the key were
+ * absent. The constructor and the config reload both come through here.
+ * @param {Record<string, any>} acct
+ * @returns {number|null}
+ */
+export function accountEndsAt(acct) {
+  if (acct?.endsAt == null) return null;
+  const endsAt = parseEndsAt(acct.endsAt);
+  if (endsAt == null) {
+    console.log(`[TeamClaude] Account "${safeLine(acct?.name, 64)}": ignoring endsAt ${safeLine(JSON.stringify(acct.endsAt) ?? String(acct.endsAt), 80)} — an end time is epoch milliseconds or an ISO 8601 date such as 2026-12-01 or 2026-12-01T09:00:00Z`);
+  }
+  return endsAt;
+}
+
+/**
+ * Until when (epoch ms) a renewal of the refresh token the account holds now
+ * is held: 0 when no hold applies to that token, and a time already past once
+ * its hold has lapsed, until a renewal succeeds or another hold replaces it, so
+ * a caller compares it with the clock. A 429's hold covers whatever token the
+ * account holds; a kept 400/401/403's covers only the token it was sent with,
+ * so a different one (a sign-in, an import, a token another install renewed
+ * that a sync pass took) is not held by it. Read at the top of
+ * ensureTokenFresh, before anything is renewed, and by the unrenewed answer
+ * for its Retry-After (server.js respondUnrenewed).
+ * @param {Record<string, any>} account
+ */
+export function refreshHeldUntil(account) {
+  const until = account?._refreshHeldUntil;
+  if (!until) return 0;
+  if (account._refreshHeldToken != null && account._refreshHeldToken !== account.refreshToken) return 0;
+  return until;
+}
+
+function planOf(/** @type {Record<string, any>} */ account) {
+  return account.hasClaudeMax === true ? 'Max' : account.hasClaudePro === true ? 'Pro' : null;
+}
+
+// Whether an entry holds a `login --long-lived` token; see long-lived.js.
+export { isLongLived };
+
 // Build a fresh in-memory account record from a config/disk account object.
 // Shared by the constructor and addAccount() so the field set can never drift
 // between startup accounts and runtime-added ones (a divergence here once left
@@ -310,6 +694,9 @@ function makeAccount(acct, index, listener = null) {
   // answer.
   if (acct.allowExtraUsage === true && !accountAllowsExtraUsage(acct)) {
     console.warn(`[TeamClaude] Account "${safeLine(acct.name, 64)}": allowExtraUsage is ignored — only an Anthropic OAuth account can serve on extra usage`);
+  }
+  if (acct.preferExtraUsage === true && !accountAllowsExtraUsage(acct)) {
+    console.warn(`[TeamClaude] Account "${safeLine(acct.name, 64)}": preferExtraUsage is ignored: set allowExtraUsage: true on an Anthropic OAuth account`);
   }
   return {
     index,
@@ -335,6 +722,8 @@ function makeAccount(acct, index, listener = null) {
     seatTier: acct.seatTier || null,
     hasClaudeMax: acct.hasClaudeMax ?? null,
     hasClaudePro: acct.hasClaudePro ?? null,
+    // Kept across restarts; see applyProfileData.
+    subscriptionLost: /** @type {{ plan: string, since: number }|null} */ (null),
     priority: acct.priority || 0,
     // Where this account sits in the list the TUI draws, arranged by the
     // operator from the settings screen. Presentation only: nothing but
@@ -344,6 +733,14 @@ function makeAccount(acct, index, listener = null) {
     // placed, which lists after every account that has been.
     displayOrder: Number.isFinite(acct.displayOrder) ? acct.displayOrder : null,
     disabled: acct.disabled || false,
+    // Taken out of service gracefully (accounts[].cordoned): no new
+    // conversation is placed here, while a conversation already on it keeps
+    // being served there (see unavailableReason and _keepOnCordoned).
+    cordoned: !!acct.cordoned,
+    // When the operator knows the account stops being usable (accounts[].endsAt),
+    // epoch ms. Ranking only: see _deadline. Nothing reads it to decide whether
+    // the account may serve.
+    endsAt: accountEndsAt(acct),
     maxUsage: acct.maxUsage ?? null,
     // Money cap in the account's currency (accounts[].maxSpend). Like maxUsage a
     // total, not a preference: at the cap the account receives nothing.
@@ -358,12 +755,18 @@ function makeAccount(acct, index, listener = null) {
     // hand-edited config cannot start billing, and Anthropic OAuth logins only
     // (see accountAllowsExtraUsage). See _pickFallback.
     allowExtraUsage: accountAllowsExtraUsage(acct),
+    preferExtraUsage: accountAllowsExtraUsage(acct) && acct.preferExtraUsage === true,
     // This account's own egress proxy, parsed (accounts[].routing). Every
     // socket opened for the account tunnels through it — request forwarding,
     // token refresh, profile, usage and quota probes — and it outranks both sx
     // and the fleet upstream proxy for this account. Null goes by the fleet
     // path. See account-routing.js.
     routing: accountRouting(acct, listener),
+    // Prepaid API credit (accounts[].credit, see api-credit.js): the validated
+    // setting, admin key included — it is read from here by the credit monitor
+    // and never copied into a payload — and what has been learned about it.
+    creditConfig: accountCredit(acct),
+    creditState: emptyCreditState(),
     // Whether this account is EXEMPT from spending one of its free Codex
     // rate-limit reset credits (see codex-reset-credits.js). Negative-only, and
     // the polarity is the opposite of what the name suggests: the switch that
@@ -375,6 +778,16 @@ function makeAccount(acct, index, listener = null) {
     // rather than making the field's default depend on it, so a config moved
     // between providers keeps saying the same thing.
     autoRedeemReset: acct.autoRedeemReset !== false,
+    // A last-resort account (accounts[].afterResets): automatic selection
+    // leaves it out until the rest of the pool is dry for a request AND the
+    // reset redeemer has had its turn (server.js, the no-account branch). A pin
+    // still reaches it directly. Only a literal `true` opts in.
+    afterResets: acct.afterResets === true,
+    // Served by the managed local oxinfer instance (accounts[].localAI, see
+    // local-ai.js): the server fills in its address and key per request.
+    // Opt-in by construction: it serves only the models its `modelMap` or a
+    // route names it for (see _localAIClaims), never a request by default.
+    localAI: acct.localAI === true,
     upstream: acct.upstream || null,
     modelMap: acct.modelMap || null,
     // Fields to drop from request bodies for this account (third-party upstreams
@@ -388,13 +801,23 @@ function makeAccount(acct, index, listener = null) {
     // state, so the line is printed once rather than per refusal.
     threadRefusalReported: false,
     models: acct.models || null,
+    // A `login --long-lived` token (long-lived.js): inference only, never
+    // refreshed. It holds no refresh token whatever its entry carries, so every
+    // gate that asks "can this account be refreshed" answers no.
+    longLived: isLongLived(acct),
     credential: acct.accessToken || acct.apiKey,
-    refreshToken: acct.refreshToken || null,
+    refreshToken: isLongLived(acct) ? null : acct.refreshToken || null,
     expiresAt: acct.expiresAt || null,
+    // When the refresh token itself lapses (epoch ms), where the provider or
+    // the imported credential file said, or 30 days from a Claude sign-in
+    // whose response said nothing (signInRefreshTokenExpiry); null otherwise.
+    // See refresh-token-expiry.js. A long-lived account has no refresh token
+    // for a date to describe.
+    refreshTokenExpiresAt: isLongLived(acct) ? null : knownRefreshTokenExpiry(acct.refreshTokenExpiresAt),
     status: 'active',
     // Why the account last went to 'error' (see _needsLogin); read only while
     // status is 'error', so a recovery path need not clear it.
-    errorReason: /** @type {{ code: string, detail: string, since: number, remedy: string }|null} */ (null),
+    errorReason: /** @type {{ code: string, detail: string, since: number, remedy: string, link: string|null }|null} */ (null),
     // No quota is known at startup, so start probing: the first response for
     // an account reveals its weekly limit and triggers re-evaluation.
     probing: true,
@@ -423,6 +846,25 @@ function makeAccount(acct, index, listener = null) {
     // valid. This cross-request cooldown is intentionally ephemeral: unlike
     // quota, it is a live routing observation and is re-learned after restart.
     entitlementDeniedUntil: null,
+    // What upstream said, when it first said it and how many times in a row.
+    // Outlives the cooldown: re-admission is not recovery, a served request is.
+    entitlementDenial: /** @type {{ detail: string|null, since: number, count: number }|null} */ (null),
+    // Bumped by each counted denial and never reset. A request carries the
+    // value it was sent under, so an answer to one already in flight when a
+    // denial was counted can neither count again nor clear a newer one.
+    entitlementEpoch: 0,
+    // Codex models this account's ChatGPT plan refused, by model exactly as sent
+    // (see markModelDenied). Per model, because the plan still serves the
+    // others. Ephemeral like the entitlement cooldown, and for the same reason.
+    modelDenials: /** @type {Map<string, ModelDenial>} */ (new Map()),
+    // Plays entitlementEpoch's part for these denials: bumped by each counted
+    // one, and each entry keeps the value that counted it.
+    modelDenialEpoch: 0,
+    // Model families this account's plan answers with "usage credits are
+    // required", by family (see markFamilyRefused). Kept across restarts, like
+    // subscriptionLost: it is a fact about the plan, not a passing observation.
+    familyRefusals: /** @type {Record<string, FamilyRefusal>} */ (Object.create(null)),
+    familyRefusalEpoch: 0,
     // The account's own routing proxy could not be reached (see
     // markRoutingFailed). Ephemeral for the same reason: a live observation.
     routingFailedUntil: /** @type {number|null} */ (null),
@@ -432,6 +874,14 @@ function makeAccount(acct, index, listener = null) {
     // that is not an error resets it.
     credentialRejectedUntil: /** @type {number|null} */ (null),
     credentialRejections: 0,
+    // Upstream billing refused this account (see markBillingRejected).
+    // Ephemeral like the holds above: a restart forgets it, and the next
+    // request asks upstream again. `billingHold` says which kind it is ('credit'
+    // until the credit cycle renews, 'cooldown' for the back-off), and the count
+    // is of consecutive refusals, reset by a served completion.
+    billingRejectedUntil: /** @type {number|null} */ (null),
+    billingHold: /** @type {'credit'|'cooldown'|null} */ (null),
+    billingRejections: 0,
     // Storm control (see admit/release): in-flight upstream requests and the
     // time this account last became the current one (starts a ramp window).
     inFlight: 0,
@@ -455,12 +905,25 @@ function makeAccount(acct, index, listener = null) {
     // The refresh token upstream last rejected as invalid, if it is still the
     // one we hold — see the dead-token guard in ensureTokenFresh.
     _deadRefreshToken: null,
+    // Until when (epoch ms) this account's refreshes are held: every refresh
+    // token's, when the token endpoint asked with a 429 not to be asked again,
+    // or only _refreshHeldToken's, after a 400/401/403 that kept it — see
+    // ensureTokenFresh and refreshHeldUntil.
+    _refreshHeldUntil: /** @type {number|null} */ (null),
+    // The refresh token a kept 400/401/403 holds, compared by value as the
+    // dead-token guard is, so a different one is tried at once; null while the
+    // hold is a 429's, which holds them all.
+    _refreshHeldToken: /** @type {string|null} */ (null),
     // Whether the token it holds was minted by the token endpoint for this
     // process — a renewal here, not one taken from the store. Only such a token
     // is fresh enough to store on callback.net (credential-sync.js). Never
     // persisted, so false at every launch, and false again whenever tokens
     // arrive from elsewhere (updateAccountTokens).
     _minted: false,
+    // Why the last token refresh failed ({ at, reason, status }), until one
+    // succeeds or tokens arrive from elsewhere: the client is told this when
+    // the account is then refused (server.js refusalMessage). Never persisted.
+    _lastRefreshFailure: /** @type {{ at: number, reason: string, status: any } | null} */ (null),
   };
 }
 
@@ -508,6 +971,13 @@ export function advisorEligibilityMode(setting) {
   return 'strict';
 }
 
+/**
+ * The unavailableReason values under which a manually pinned session's requests
+ * fail upstream rather than being served: a pin never fails over, so session
+ * advice reports such a pin as unavailable ahead of every other check.
+ */
+const PIN_NOT_SERVED = new Set(['throttled', 'exhausted', 'error', 'upstream-rejected', 'credits-required']);
+
 export class AccountManager {
   /**
    * @param {Array<Object>} accounts  config entries, credentials resolved
@@ -521,15 +991,18 @@ export class AccountManager {
    * @param {number} [opts.statusStaleMs]
    * @param {number} [opts.forcedRefreshFloorMs]
    * @param {Array<Object>} [opts.routes]
-   * @param {Object} [opts.ramp]
+   * @param {Object} [opts.ramp]  the config's `stormRamp`, checked by stormRampSettings
    * @param {boolean|string} [opts.distributeSessions]
    * @param {Object} [opts.adaptive]
    * @param {Object} [opts.sessionTracker]
    * @param {Object} [opts.expiryRouting]
+   * @param {boolean} [opts.preferSoonestWeeklyReset]  earliest-deadline-first rotation (see setPreferSoonestWeeklyReset)
+   * @param {boolean} [opts.switchOnSessionReset]  move to an account whose 5h window just reset (see setSwitchOnSessionReset)
+   * @param {Object} [opts.sessionAdvice]
    * @param {string} [opts.advisorEligibility]  'strict' (default) or 'prefer'
    * @param {{ host: string, port: number }|null} [opts.listener]  this server's own address, so an accounts[].routing that points back at it is refused (see accountRouting)
    */
-  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, refreshCoordinator = (_account, refresh, _info) => refresh(), throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting, advisorEligibility, listener = null } = {}) {
+  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, refreshCoordinator = (_account, refresh, _info) => refresh(), throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting, sessionAdvice, preferSoonestWeeklyReset = false, switchOnSessionReset = true, advisorEligibility, listener = null } = {}) {
     // How long a just-minted token is trusted against a forced refresh.
     this._forcedRefreshFloorMs = forcedRefreshFloorMs;
     // Injectable for tests (mirrors Prober's probeFn); defaults to the real
@@ -541,6 +1014,8 @@ export class AccountManager {
     this.listener = listener;
     this.accounts = accounts.map((acct, index) => makeAccount(acct, index, listener));
     this.currentIndex = 0;
+    /** @type {Record<string, any>|null} */
+    this._manualAccount = null;
     // Session awareness (issue #109). The tracker is always on (passive — it just
     // observes the x-claude-code-session-id header for the status readout).
     // `distributeSessions` gates the behavioural change: keep each session on its
@@ -548,7 +1023,22 @@ export class AccountManager {
     // accounts by load instead of funnelling them all onto the current one.
     /** @type {SessionTracker} */
     this.sessionTracker = sessionTracker || new SessionTracker();
-    // 'off' | 'even' | 'adaptive'. `distributeSessions` stays a boolean beside
+    // Sessions the operator moved onto a named account (`teamclaude switch
+    // --session`, issue #543). Applied by the request path like a TC_ACCT pin;
+    // nothing in selection reads it.
+    /** @type {SessionPins} */
+    this.sessionPins = new SessionPins();
+    // Which conversations were already asked to compact ahead of a switch
+    // (`compactBeforeSwitch`, issue #709). Kept here because this object is the
+    // one thing the base listener and every MITM tunnel listener share, so
+    // there is one record per fleet. Empty and unread unless the setting is on.
+    /** @type {CompactAsks} */
+    this.compactAsks = new CompactAsks();
+    // Session id -> when its move advice may speak again, after a move or a
+    // decline (see noteAdviceCooldown). Runtime only, like the pins beside it.
+    /** @type {Map<string, number>} */
+    this.adviceCooldowns = new Map();
+    // 'off' | 'even' | 'adaptive' | 'load'. `distributeSessions` stays a boolean beside
     // it ("is distribution on at all") because the status readout, the TUI
     // header and the remote dashboard all ask only that question.
     this.distributionMode = distributionMode(distributeSessions);
@@ -562,6 +1052,22 @@ export class AccountManager {
     // Hands out stamps no other reading can equal (see _activityStamp).
     this._busyStamp = 0;
     this.concurrencyLearner = new ConcurrencyLearner(adaptive);
+    // Read off the adaptive settings by _applyAdaptiveSettings, here and on
+    // every reload (setAdaptive); declared here for their types.
+    /** @type {'burndown'|'pressure'} */
+    this.scoring = 'burndown';
+    /** @type {boolean} */
+    this.pressureFiveHour = false;
+    /** @type {number} */
+    this.fiveHourSoftMargin = 0;
+    this._applyAdaptiveSettings();
+    // The stored quota series behind the fleet forecast (#550). Empty until the
+    // server loads its file (index.js) or samples accumulate; the manager only
+    // samples into it and reads it, the file I/O lives with the caller.
+    /** @type {QuotaSeries} */
+    this.quotaSeries = new QuotaSeries();
+    /** @type {{ series: QuotaSeries, key: string, value: { forecast: import('./fleet-forecast.js').FleetForecast|null, timeline: FleetTimelineStatus|null } }|null} */
+    this._fleetForecastCache = null;
     // The last adaptiveStats() a status read computed, and when. Time is the
     // only thing that invalidates it (see _adaptiveStatsCached).
     this._adaptiveStatsCache = null;
@@ -610,6 +1116,10 @@ export class AccountManager {
     // takes a reading.
     this._obsGen = 0;
     this.setExpiryRouting(expiryRouting);
+    this.setPreferSoonestWeeklyReset(preferSoonestWeeklyReset);
+    this.setSwitchOnSessionReset(switchOnSessionReset);
+    /** @type {SessionAdviceConfig} */
+    this.sessionAdviceConfig = normalizeSessionAdvice(sessionAdvice);
     // The rollover mechanism's whole state for the sticky current account: one
     // observation, { idx, windows: name → reset }, of the account traffic was
     // resting on when a request last arrived to find it there. Null while the
@@ -626,16 +1136,10 @@ export class AccountManager {
     // hit it at once and instantly throttle it — cascading down the fleet
     // (issue #84). admit() caps concurrent requests to a just-switched account
     // and ramps the cap up over a short window, so the first few reveal whether
-    // it's also near-exhausted before the whole herd commits.
-    this.ramp = {
-      enabled: true,
-      startConc: 1,       // concurrent requests allowed at the instant of a switch
-      stepConc: 1,        // cap increase per stepMs
-      stepMs: 250,        // → +stepConc every 250ms (default ramps ~4 req/s)
-      windowMs: 30_000,   // after this, pacing stops entirely (cap = Infinity)
-      pollMs: 50,         // how often a waiting request re-checks the cap
-      ...ramp,
-    };
+    // it's also near-exhausted before the whole herd commits. The settings are
+    // fixed here, and stormRampSettings is the one way in: a config reload does
+    // not re-read them.
+    this.ramp = stormRampSettings(ramp);
     // When every account reads as over-quota we would otherwise refuse locally
     // forever (a stale cached utilization is never re-validated because no
     // request is ever sent). Instead, allow one real upstream probe at most this
@@ -643,7 +1147,8 @@ export class AccountManager {
     this.probeIntervalMs = 60_000;
     this._nextProbeAt = 0;
     // Fallback episodes, keyed by selection scope (`_cursorKey(model, null,
-    // provider)`) → { account, model, provider, paid, hopOnly, usedMinorAt }.
+    // provider)`) → Map<account, { model, provider, paid, hopOnly, usedMinorAt,
+    // advisors, preferred }>.
     // Scoped because availability is: with every Fable bucket spent and Opus
     // fine, the Fable scope is on the fallback while the Opus scope is not, and
     // one fleet-wide marker had each Opus request "end" the episode and each
@@ -762,29 +1267,46 @@ export class AccountManager {
   }
 
   /**
+   * Whether a bucket's reading has reached its cap. A cap of 0 is a hard stop:
+   * it is reached with any reading, and with none, since no request may be
+   * sent to learn one. `maxUsage: 0` and `{ "default": 0 }` are the same cap.
+   * @param {number|null} cap
+   * @param {unknown} used
+   */
+  _atCap(cap, used) {
+    if (cap == null) return false;
+    if (cap <= 0) return true;
+    return typeof used === 'number' && used >= cap;
+  }
+
+  /**
    * The bucket that has reached this account's cap for `model`, or null.
    *
    * The shared buckets (unified5h, unified7d) cap every request; a family bucket
    * caps only the family it meters, so a Fable cap stops Fable and leaves Opus
    * alone. Both apply: a Fable request is capped by whichever binds first.
+   *
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
    */
   capExceeded(account, model = null) {
-    // The money cap first: it is the budget the usage caps exist to protect, and
-    // it is account-wide — no model is exempt from costing money. `spend` is the
-    // upstream month-to-date record, refreshed only by the quota probe
+    // The money cap first: it is the budget the usage caps exist to protect.
+    // Past it the account is held to its included quota, as if every bucket
+    // this request meters had a hard cap of 1.0 — see _spendCapBinds. `spend`
+    // is the upstream month-to-date record, refreshed only by the quota probe
     // (prober.js, on its interval) and the TUI's `p` refresh — a response
     // carries no spend figure — so the cap binds within one probe interval of
     // the figure being reached, and a new month lifts it on the next reading
     // by itself.
-    if (account?.maxSpend != null && spendCapReached(account.maxSpend, account.quota?.spend)) return 'spend';
-    if (!account?.maxUsage) return null;
+    if (this._spendCapBinds(account, model)) return 'spend';
+    if (account?.maxUsage == null) return null;
     const q = account.quota;
     // Same reason _isNearQuota does this first: a window that has already reset
     // must not read as capped on a value that no longer applies.
     this._clearExpiredQuotas(account);
 
     const cap5h = this.capFor('unified5h', account);
-    if (cap5h != null && q.unified5h != null && q.unified5h >= cap5h) return 'unified5h';
+    if (this._atCap(cap5h, q.unified5h)) return 'unified5h';
 
     // The shared weekly bucket caps every request, family requests included:
     // family spend meters into BOTH its own bucket and the shared one (#175), so
@@ -793,16 +1315,12 @@ export class AccountManager {
     // a threshold gates on the governing bucket alone — but a threshold is a
     // preference and a cap is a total.
     const capWeekly = this.capFor('unified7d', account);
-    if (capWeekly != null && q.unified7d != null && q.unified7d >= capWeekly) return 'unified7d';
+    if (this._atCap(capWeekly, q.unified7d)) return 'unified7d';
 
     // …and on top of it, the family bucket that meters THIS model, when the
     // family has one. A Fable cap stops Fable and leaves Opus alone.
-    const familyKey = this._weeklyBucketFor(model);
-    if (familyKey !== 'unified7d') {
-      const familyCap = this.capFor(familyKey, account);
-      const familyVal = q[familyKey];
-      if (familyCap != null && familyVal != null && familyVal >= familyCap) return familyKey;
-    }
+    const family = this._familyCapBucket(account, model);
+    if (family) return family;
 
     const tokensCap = this.capFor('tokens', account);
     if (tokensCap != null && q.tokensLimit != null && q.tokensRemaining != null
@@ -815,16 +1333,155 @@ export class AccountManager {
     return null;
   }
 
-  /** The family weekly bucket that has reached its cap for `model`, or null.
-   * The advisor check needs this narrower form: the shared buckets were already
-   * decided for the executor model, and only the advisor's own family is new. */
-  _familyCapExceeded(account, model) {
-    if (!account?.maxUsage) return null;
+  /**
+   * Whether this account has spent its money cap (accounts[].maxSpend) this
+   * month. Says nothing about a request: see _spendCapBinds for that.
+   * @param {Record<string, any>} account
+   */
+  _spendCapReached(account) {
+    return account?.maxSpend != null && spendCapReached(account.maxSpend, account.quota?.spend);
+  }
+
+  /**
+   * Whether the money cap bars a request for `model` on `account`.
+   *
+   * The cap is on what the account BILLS, and a request served from included
+   * subscription quota bills nothing. So past the cap the account is held to
+   * that quota for the rest of the month — as if it had a hard `maxUsage` of
+   * 1.0 on every bucket the request meters — and serves only a request that is
+   * provably free: the shared 5-hour and shared weekly readings both known and
+   * under 1.0, plus, for a model with its own family bucket (Fable, Sonnet, or
+   * a route's `bucket`), that bucket under 1.0 too, since family spend meters
+   * into both (#175) — a family bucket the plan does not report leaves the
+   * shared ones to govern (see _familySpendCapBinds). With no model (a status read) only the
+   * shared buckets are judged, as the maxUsage path does.
+   *
+   * Unknown is never proof a request is free, so a missing reading binds:
+   * expired windows are cleared first, so a reading past its reset is unknown
+   * rather than an old number, and a fresh upstream `rejected` binds too. The
+   * one absence that does not bind is a stated one: a plan that meters no
+   * weekly window (`weeklyWindowStated === false`, a Team seat) has no weekly
+   * quota to run past, and one that meters no session window
+   * (`sessionWindowStated === false`) has no 5-hour quota to run past. The usage probe's spend record carries no "billing
+   * right now" flag — the overage-status headers are not kept (see server.js)
+   * — so the buckets are the only evidence, and utilization reaching 1.0 is
+   * what overage looks like in them.
+   *
+   * The margin is 1.0, not the switch threshold: under the threshold is a
+   * rotation preference, under 1.0 is free. The slack is no wider than the
+   * dollar figure's: readings come from responses and the probe, so what can
+   * still bill is a request in flight when a bucket fills, or a reading that
+   * drifted since the last one.
+   *
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
+   */
+  _spendCapBinds(account, model = null) {
+    if (!this._spendCapReached(account)) return false;
+    this._clearExpiredQuotas(account);
+    const q = account.quota;
+    if (q.unifiedStatus === 'rejected') return true;
+    if (q.unified5h != null ? !underOne(q.unified5h) : q.sessionWindowStated !== false) return true;
+    if (q.unified7d != null ? !underOne(q.unified7d) : q.weeklyWindowStated !== false) return true;
+    return this._familySpendCapBinds(account, model);
+  }
+
+  /** The family half of _spendCapBinds: whether `model`'s own weekly bucket, if
+   * it has one, is spent on an account past its money cap. Callers have already
+   * established the cap is reached and cleared expired windows.
+   *
+   * A null family reading does not bind, unlike a null shared one: most plans
+   * meter no Sonnet (or Fable) bucket at all, and an expired one has reset, so
+   * either way the shared buckets — already required known and under 1.0 —
+   * govern the request, as they do in _isNearQuota. Treating null as spent
+   * would bar a whole family on every plan without its bucket for the month.
+   * The probe that maxSpend requires reads every family bucket the plan has.
+   * A learned scoped weekly bucket for the family counts too, as it does in
+   * _governingWeekly: spent, it is overage like any other.
+   * @param {Record<string, any>} account
+   * @param {string|null} model
+   */
+  _familySpendCapBinds(account, model) {
     const key = this._weeklyBucketFor(model);
-    if (key === 'unified7d') return null;
-    const cap = this.capFor(key, account);
-    const val = account.quota[key];
-    return cap != null && val != null && val >= cap ? key : null;
+    const v = account.quota[key];
+    if (key !== 'unified7d' && v != null && v >= 1) return true;
+    const scoped = this._scopedWeekly(account, model)?.utilization;
+    return scoped != null && scoped >= 1;
+  }
+
+  /** The family weekly bucket that has reached its cap for `model`, or null —
+   * or 'spend' when the account is past its money cap and that bucket is not
+   * provably free (see _spendCapBinds). The advisor check needs this narrower
+   * form: the shared buckets were already decided for the executor model, and
+   * only the advisor's own family is new.
+   * @param {Record<string, any>} account
+   * @param {string|null} model
+   */
+  _familyCapExceeded(account, model) {
+    if (this._spendCapReached(account)) {
+      this._clearExpiredQuotas(account);
+      if (this._familySpendCapBinds(account, model)) return 'spend';
+    }
+    if (account?.maxUsage == null) return null;
+    // As in capExceeded: _withoutAdvisorCapped asks before expired windows are
+    // cleared, and a window that has reset is never capped on the old reading.
+    this._clearExpiredQuotas(account);
+    return this._familyCapBucket(account, model);
+  }
+
+  /** The family weekly bucket metering `model` that is at its cap, or null:
+   * the family's dedicated bucket, or without one the learned scoped weekly
+   * for the family against the weekly cap, as _governingWeekly reads them.
+   * @param {Record<string, any>} account
+   * @param {string|null} model */
+  _familyCapBucket(account, model) {
+    const key = this._weeklyBucketFor(model);
+    if (key !== 'unified7d') return this._atCap(this.capFor(key, account), account.quota[key]) ? key : null;
+    const scoped = this._scopedWeekly(account, model)?.utilization;
+    return scoped != null && this._atCap(this.capFor('unified7d', account), scoped) ? 'scopedWeekly' : null;
+  }
+
+  /**
+   * The cap that bars this request from `account`, or null: the executor's
+   * caps and, when the request declares one, the advisor model's own family
+   * cap. For the paths that pick an account without unavailableReason — the
+   * exhausted-fleet probe, the paid fallback, the all-unavailable revival, a
+   * pin, the re-check after admission — so a cap binds on every path a request
+   * can take. Returns 'spend' when the money cap binds on the executor's
+   * buckets or the advisor's family, and 'model-unsupported' while the
+   * account's plan is refusing this model (see markModelDenied). Under
+   * `advisorEligibility: "prefer"` the advisor is a preference rather than a
+   * requirement, so only the executor's caps apply.
+   *
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
+   */
+  capBars(account, model = null, advisorModel = null, { pinned = false, recheckFamily = false } = {}) {
+    advisorModel = this._advisorOn(account, advisorModel);
+    return this.capExceeded(account, model)
+      || (advisorModel && this.advisorEligibility !== 'prefer' ? this._familyCapExceeded(account, advisorModel) : null)
+      // Not a cap, but the same kind of bar, needed on the same paths: these
+      // are the paths that skip unavailableReason, which also checks it.
+      || (this._modelDenied(account, model) ? 'model-unsupported' : null)
+      // Not for a pin: the operator named the account, so the request goes to
+      // it and upstream gives its own answer, and a served one ends the hold.
+      || (!pinned && !recheckFamily && (this._familyRefused(account, model) || this._familyRefused(account, advisorModel))
+        ? 'credits-required' : null);
+  }
+
+  /**
+   * Why a hard pin (TC_ACCT, a session pin) to `account` is not forwarded, or
+   * null when it is: a subscription of another provider, or a capBars bar. The
+   * pinned branch of forwardRequest (server.js) applies exactly this.
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
+   * @param {string} [provider]
+   */
+  pinBars(account, model = null, advisorModel = null, provider = DEFAULT_PROVIDER) {
+    if (!canServeProvider(account, provider)) return 'provider';
+    return this.capBars(account, model, advisorModel, { pinned: true });
   }
 
   /** Start (or restart) the ramp window for an account that just became current,
@@ -834,12 +1491,18 @@ export class AccountManager {
   }
 
   /**
-   * Move the cursor, and only the cursor. A reading is taken where a request
-   * finds traffic resting, never where a selection aims it, so no caller of
-   * this method owes one. Its only write is `_firstSightOn`'s: it restores a
-   * held roll to its own account, and otherwise writes where nothing is lost.
+   * Move the cursor. A move to another account releases this provider's manual
+   * choice (setCurrentAccount): rotation left it, so it no longer outranks
+   * anything. A walk that re-ranks and lands on the same account moved nothing
+   * and releases nothing.
+   * A reading is taken where a request finds traffic resting, never where a
+   * selection aims it, so no caller of this method owes one. `_firstSightOn`
+   * restores a held roll to its own account, and otherwise writes where
+   * nothing is lost.
    */
   _setCurrent(account) {
+    if (this._manualAccount && account !== this._manualAccount
+        && (this._selectingProvider == null || this._selectingProvider === providerOf(this._manualAccount))) this._manualAccount = null;
     this.currentIndex = account.index;
     // A move made by an operator or a poll names the provider cursor of the
     // account it lands on. A move inside a selection walk does not: the walk
@@ -851,6 +1514,48 @@ export class AccountManager {
     this._firstSightOn(this._currentObs ??= newObservation(), account);
   }
 
+  // Entry IDs, never credentials, names or positions. Ambiguous IDs are not
+  // identities even if only one of the duplicate entries is currently enabled.
+  //
+  // A disabled account is still an identity. Disabling one leaves the pins on
+  // it in place while the server runs (every placement path skips an account
+  // that is not available and writes nothing), so a pin saved or restored while
+  // its account is disabled is the same dormant pin, and is there again when
+  // the account is enabled.
+  exportAffinityState() {
+    const identities = this._affinityAccounts();
+    return this.sessionTracker.exportAffinity(index => {
+      const account = this.accounts[index];
+      return account && identities.get(account.id) === account
+        ? { id: account.id, provider: providerOf(account) } : null;
+    });
+  }
+
+  /** @param {unknown} snapshot */
+  restoreAffinityState(snapshot) {
+    const identities = this._affinityAccounts();
+    this.sessionTracker.restoreAffinity(snapshot, ref => {
+      const account = identities.get(ref.id);
+      return account && providerOf(account) === ref.provider ? account.index : null;
+    });
+    // Nothing survives the knob being off, as setExpiryRouting applies it.
+    const { enabled, preempt } = /** @type {{enabled: boolean, preempt: boolean}} */ (this.expiryRouting);
+    if (!enabled || !preempt) this.sessionTracker.clearObservations();
+  }
+
+  _affinityAccounts() {
+    /** @type {Map<string, any>} */
+    const identities = new Map();
+    const seen = new Set();
+    for (const account of this.accounts) {
+      if (typeof account.id !== 'string' || !account.id) continue;
+      if (seen.has(account.id)) { identities.delete(account.id); continue; }
+      seen.add(account.id);
+      identities.set(account.id, account);
+    }
+    return identities;
+  }
+
   /**
    * Make the account at `index` current on an operator's say-so: the TUI's 's'
    * and the /teamclaude/switch endpoint are the same act by two routes.
@@ -859,7 +1564,183 @@ export class AccountManager {
     const account = this.accounts[index];
     if (!account) return false;
     this._setCurrent(account);
+    this._manualAccount = account;
     return true;
+  }
+
+  /**
+   * The operator's manual choice (setCurrentAccount) as the extra-usage
+   * preference reads it, or null when it has no say in this request.
+   *
+   * Only consulted in a fleet where some account sets `preferExtraUsage`;
+   * without one this answers null and a manual switch is exactly what
+   * `_isManualChoice` makes of it: a hold against the automatic rankings while
+   * the account is available, and nothing past its switch threshold.
+   *
+   * With the preference in the fleet there are two answers. `fallback: false`
+   * when the chosen account can serve normally: the operator's choice is in
+   * charge, so the preference stands aside (_preferredExtraUsage) and the
+   * ordinary walk serves from it, except where new conversations do not read
+   * the choice (_manualChoiceUnread): there this answers null and the
+   * preference stays. `fallback: true` when it is past its threshold and is
+   * itself one of the accounts the preference would spend on
+   * (_preferredFallbackTier): the switch then keeps traffic on it rather than
+   * on another preferred subscription. The switch never widens what may be
+   * spent. A target without `preferExtraUsage`, one outranked by an API
+   * account's priority, or one whose paid credits would be used while a
+   * subscription still has included quota, gets null and rotation proceeds as
+   * if no switch had been made.
+   *
+   * The choice counts only for the provider its account belongs to, and only
+   * while that provider's cursor is still on it: `_setCurrent` releases
+   * `_manualAccount` on a move to another account, and a cursor that left by a
+   * path that does not go through `_setCurrent` is caught here.
+   *
+   * @param {Set<number>|null} exclude
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   * @param {string} provider
+   * @returns {{ account: Record<string, any>, paid: boolean, fallback: boolean }|null} */
+  _manualSelection(exclude, model, advisorModel, provider) {
+    if (!this.accounts.some(a => a.preferExtraUsage)) return null;
+    const account = this._manualAccount;
+    if (!account || providerOf(account) !== provider) return null;
+    if (this.accounts[account.index] !== account
+        || this._currentIndexForProvider(provider) !== account.index) return null;
+    if (exclude?.has(account.index)) return null;
+    if (this._isAvailable(account, model, advisorModel)) {
+      return this._manualChoiceUnread(exclude, model, advisorModel, provider) ? null : { account, paid: false, fallback: false };
+    }
+    const tier = this._preferredFallbackTier(account, exclude, model, advisorModel, provider);
+    return tier ? { account, paid: tier === 'paid', fallback: true } : null;
+  }
+
+  /**
+   * Whether the operator's manual choice is one that new conversations do not
+   * read, in a fleet with `preferExtraUsage`. With distributeSessions on they
+   * are placed within the best priority tier, so an available choice that an
+   * account of strictly higher priority outranks for this request takes no
+   * new conversation; eligibility() reports such a switch as not taking
+   * effect, asking without a model, so for a model a route keeps off that
+   * account the two can differ.
+   *
+   * Such a choice does not set the preference aside (_manualSelection), or
+   * new conversations would move off the preferred subscription onto the
+   * higher-priority account's API capacity. And the preference's pick leaves
+   * the cursor where it is (_activateFallback), as placement does, so the
+   * recorded choice is still there if distribution is turned off.
+   *
+   * @param {Set<number>|null} exclude
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   * @param {string} provider
+   * @returns {boolean} */
+  _manualChoiceUnread(exclude, model, advisorModel, provider) {
+    const account = this._manualAccount;
+    if (!this.distributeSessions || !account || !this.accounts.some(a => a.preferExtraUsage)) return false;
+    if (providerOf(account) !== provider || this.accounts[account.index] !== account
+        || this._currentIndexForProvider(provider) !== account.index) return false;
+    if (exclude?.has(account.index) || !this._isAvailable(account, model, advisorModel)) return false;
+    return !!this._outrankedByPriority(account, model, advisorModel, this._excludeOtherProviders(exclude, provider));
+  }
+
+  /**
+   * Whether the `preferExtraUsage` preference applies to this request, as the
+   * exclude set that confines selection to the preferred subscriptions, or
+   * null when the request is routed as it would be without the key.
+   *
+   * It applies only when every one of these holds, in this order:
+   *  - some account sets `preferExtraUsage` (otherwise nothing here runs);
+   *  - the operator's manual choice is not in charge (_manualSelection);
+   *  - no eligible route pin covers the request, since a pin outranks it;
+   *  - some account can serve normally, and none of those is a subscription.
+   *    A subscription under its threshold is always used first, and when
+   *    nothing at all can serve there is no API capacity to go ahead of, so
+   *    the ordinary exhausted-fleet fallback (_selectFallback) decides;
+   *  - a preferred subscription qualifies (_preferredFallbackCandidates).
+   *
+   * So the only thing the preference ever changes is which of two is used
+   * first: an API key or backend with normal capacity, or a preferred
+   * subscription past its switch threshold.
+   *
+   * The returned set names every account but the candidates, the caller's own
+   * exclusions included, so it replaces `exclude` rather than adding to it.
+   *
+   * @param {Set<number>|null} exclude
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   * @param {string} provider
+   * @returns {Set<number>|null} */
+  _preferredExtraUsage(exclude, model, advisorModel, provider) {
+    if (!this.accounts.some(a => a.preferExtraUsage)) return null;
+    if (this._manualSelection(exclude, model, advisorModel, provider)) return null;
+    const reachable = this.accounts.filter(a => !exclude?.has(a.index) && canServeProvider(a, provider));
+    const pinned = this._pinnedAccountForModel(model, advisorModel);
+    if (pinned && reachable.includes(pinned) && this._isAvailable(pinned, model, advisorModel)) return null;
+    const normal = reachable.filter(a => this._isAvailable(a, model, advisorModel));
+    if (!normal.length || normal.some(isSubscriptionAccount)) return null;
+    const candidates = this._preferredFallbackCandidates(exclude, model, advisorModel, provider);
+    if (!candidates.length) return null;
+    const selected = new Set(candidates.map(a => a.index));
+    return new Set(this.accounts.filter(a => !selected.has(a.index)).map(a => a.index));
+  }
+
+  /**
+   * The subscriptions the preference may spend on for this request: the one
+   * place the spending order of `preferExtraUsage` is decided. Selection, the
+   * session pin, the manual switch, eligibility() and the episode sweep all
+   * ask here, so none of them can spend what another would refuse.
+   *
+   * The order, cheapest first, and each step stops the ones after it:
+   *  1. A subscription under its switch threshold. While one can serve, the
+   *     answer is empty: normal rotation uses it.
+   *  2. Included quota past the threshold (the `free` tier). If ANY reachable
+   *     subscription has some, only those that also set `preferExtraUsage`
+   *     are candidates. When the only free quota is on subscriptions without
+   *     the key the answer is empty, so no preferred account is billed while
+   *     quota already paid for is left; the default order then applies (API
+   *     capacity first, and that free quota once the fleet is exhausted).
+   *  3. Paid credits (the `paid` tier), on accounts with both
+   *     `allowExtraUsage` and `preferExtraUsage`, only when step 2 found no
+   *     free quota anywhere.
+   *
+   * Last, an API account or backend with a strictly lower `priority` number
+   * than a candidate keeps its rank over it: a candidate must be at least as
+   * preferred as the best account that can serve normally.
+   *
+   * Every hard gate is fallbackTier's: a disabled, cordoned, capped,
+   * throttled or route-excluded account has no tier and is never a candidate.
+   *
+   * @param {Set<number>|null} exclude
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   * @param {string} provider
+   * @returns {Array<Record<string, any>>} */
+  _preferredFallbackCandidates(exclude, model, advisorModel, provider) {
+    if (!this.accounts.some(a => a.preferExtraUsage)) return [];
+    const reachable = this.accounts.filter(a => !exclude?.has(a.index) && canServeProvider(a, provider));
+    const normal = reachable.filter(a => this._isAvailable(a, model, advisorModel));
+    if (normal.some(isSubscriptionAccount)) return [];
+    const permitted = reachable.filter(a => a.allowExtraUsage && a.preferExtraUsage && this.fallbackTier(a, model, advisorModel));
+    if (!permitted.length) return [];
+    const free = reachable.filter(a => isSubscriptionAccount(a) && this.fallbackTier(a, model, advisorModel) === 'free');
+    const candidates = free.length ? free.filter(a => a.preferExtraUsage) : permitted;
+    const priority = Math.min(...normal.map(a => a.priority || 0));
+    return candidates.filter(a => (a.priority || 0) <= priority);
+  }
+
+  /** `account`'s tier as a preferred candidate for this request ('free' or
+   * 'paid'), or null when the preference may not spend on it (see
+   * _preferredFallbackCandidates).
+   * @param {Record<string, any>} account
+   * @param {Set<number>|null} exclude
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   * @param {string} provider
+   * @returns {'free'|'paid'|null} */
+  _preferredFallbackTier(account, exclude, model, advisorModel, provider) {
+    if (!this._preferredFallbackCandidates(exclude, model, advisorModel, provider).includes(account)) return null;
+    return this.fallbackTier(account, model, advisorModel);
   }
 
   /** Max concurrent upstream requests allowed to `account` right now. Infinity
@@ -879,15 +1760,20 @@ export class AccountManager {
    * Reserve a concurrency slot on `account` before sending upstream. Waits while
    * the account is in a rate-limit pause (a 429's retry-after window) and while
    * it is over its current ramp cap. Fail-open: returns true once a slot is taken
-   * (always eventually — the pause ends and the ramp cap grows), or false if
-   * `isAborted()` reports the client went away while waiting. Pair every `true`
-   * with a `release(index)`.
+   * (always eventually — the pause ends, and the ramp cap starts above 0, grows
+   * and lifts once the window is over; stormRampSettings keeps every number it
+   * is built from finite and above 0), or false if `isAborted()` reports the
+   * client went away while waiting. Pair every `true` with a `release(index)`.
    */
   async admit(index, isAborted) {
     const account = this.accounts[index];
     if (!account) return true;
     while (true) {
       if (isAborted?.()) return false;
+      // Removed while this request waited (removeAccount leaves it at -1): there
+      // is nothing left to wait for, so stop at once and take no slot. The
+      // caller sees the account has left and does not send.
+      if (account.index < 0) return true;
       const now = Date.now();
       // Rate-limit pause: hold new requests off this account until the window
       // passes instead of flooding it (which would deepen the 429). Not a
@@ -958,15 +1844,39 @@ export class AccountManager {
 
   /** Keep an OAuth-policy-denied account out of automatic rotation temporarily.
    * Extend an existing cooldown, never shorten it. Returns the expiry timestamp,
-   * or null when the account is missing or the cooldown is disabled. */
-  markEntitlementDenied(index, seconds = ENTITLEMENT_DENIAL_COOLDOWN_SECONDS) {
+   * or null when the account is missing or the cooldown is disabled.
+   * @param {number} index
+   * @param {{ detail?: string|null, epoch?: number, seconds?: number }} [denial]
+   *   upstream's message (already bounded), the entitlementEpoch the refused
+   *   request was sent under, and a length overriding the one the count gives */
+  markEntitlementDenied(index, { detail = null, epoch, seconds } = {}) {
     const account = this.accounts[index];
     if (!account) return null;
-    const duration = Number(seconds);
+    if (epoch != null && epoch < account.entitlementEpoch) return account.entitlementDeniedUntil;
+    const now = Date.now();
+    const prior = account.entitlementDenial;
+    const count = (prior?.count || 0) + 1;
+    const steps = ENTITLEMENT_DENIAL_COOLDOWNS_SECONDS;
+    const duration = Number(seconds ?? steps[Math.min(count, steps.length) - 1]);
     if (!Number.isFinite(duration) || duration <= 0) return null;
-    const until = Date.now() + duration * 1000;
-    account.entitlementDeniedUntil = Math.max(account.entitlementDeniedUntil || 0, until);
+    account.entitlementEpoch++;
+    account.entitlementDenial = { detail: detail || prior?.detail || null, since: prior?.since ?? now, count };
+    account.entitlementDeniedUntil = Math.max(account.entitlementDeniedUntil || 0, now + duration * 1000);
     return account.entitlementDeniedUntil;
+  }
+
+  /** A completion served for a request sent after the last denial is proof the
+   * organization allows OAuth again: lift the cooldown and forget the denials,
+   * so the next one starts from the shortest.
+   * Takes the account the completion was served by, not its index: a removal
+   * while the request was out renumbers the rest.
+   * @param {Record<string, any>} account
+   * @param {number} epoch  the entitlementEpoch the served request was sent under */
+  clearEntitlementDenied(account, epoch) {
+    if (this.accounts[account?.index] !== account) return;
+    if (!account.entitlementDenial || epoch < account.entitlementEpoch) return;
+    account.entitlementDeniedUntil = null;
+    account.entitlementDenial = null;
   }
 
   /** True while an account is in its OAuth entitlement cooldown. Expiry is
@@ -979,10 +1889,182 @@ export class AccountManager {
     return false;
   }
 
-  /** Public form used by the request path to re-check an account after waiting
-   * in storm-control admission. */
-  isEntitlementDenied(index, now = Date.now()) {
-    return this._entitlementDenied(this.accounts[index], now);
+  /** Public form for the callers outside selection: the request path re-checks
+   * an account after waiting in storm-control admission, and the warmer asks
+   * before it sends a warm-up. Always on this manager's clock (Date.now), the
+   * one markEntitlementDenied writes the cooldown on: a read that finds the
+   * cooldown over also clears it for rotation, so a caller's own clock would
+   * decide the manager's state. */
+  isEntitlementDenied(index) {
+    return this._entitlementDenied(this.accounts[index]);
+  }
+
+  /** Keep a Codex account out of rotation for one model its ChatGPT plan
+   * refused to serve. The plan still serves other models, so only this model
+   * is barred. Extends a cooldown, never shortens it. Returns the expiry
+   * timestamp, or null when there is nothing to hold.
+   * @param {number} index
+   * @param {string|null} model  the model the refused request named
+   * @param {{ detail?: string|null, epoch?: number }} [denial]  upstream's
+   *   message (already bounded), and the modelDenialEpoch the refused request
+   *   was sent under */
+  markModelDenied(index, model, { detail = null, epoch } = {}) {
+    const account = this.accounts[index];
+    const key = model ? modelDenialKey(model) : '';
+    if (!account || !key) return null;
+    const denials = account.modelDenials;
+    const prior = denials.get(key);
+    if (prior && epoch != null && epoch < prior.epoch) return prior.until;
+    const now = Date.now();
+    const count = (prior?.count || 0) + 1;
+    const steps = MODEL_DENIAL_COOLDOWNS_SECONDS;
+    const until = Math.max(prior?.until || 0, now + steps[Math.min(count, steps.length) - 1] * 1000);
+    // Re-inserted so key order is recency, and the oldest makes room.
+    denials.delete(key);
+    for (const oldest of denials.keys()) {
+      if (denials.size < MAX_MODEL_DENIALS) break;
+      denials.delete(oldest);
+    }
+    denials.set(key, {
+      model: key, until, detail: detail || prior?.detail || null, since: prior?.since ?? now, count,
+      epoch: ++account.modelDenialEpoch,
+    });
+    return until;
+  }
+
+  /** A completion of `model` for a request sent after its last denial proves
+   * the plan serves it again: forget the denials, so the next one starts from
+   * the shortest cooldown. Takes the account, as clearEntitlementDenied does.
+   * @param {Record<string, any>} account
+   * @param {string|null} model
+   * @param {number} epoch  the modelDenialEpoch the served request was sent under */
+  clearModelDenied(account, model, epoch) {
+    if (!model || this.accounts[account?.index] !== account) return;
+    const key = modelDenialKey(model);
+    if (!key) return;
+    const entry = account.modelDenials.get(key);
+    if (entry && epoch >= entry.epoch) account.modelDenials.delete(key);
+  }
+
+  /** The denial recorded for `model` on `account`, or null.
+   * @param {Record<string, any>} account
+   * @param {string|null} model
+   * @returns {ModelDenial|null} */
+  modelDenial(account, model) {
+    return (model && account?.modelDenials?.get(modelDenialKey(model))) || null;
+  }
+
+  /** True while `account` sits out `model` (see markModelDenied). Expiry is
+   * consumed lazily, as the entitlement cooldown's is; the entry stays, so a
+   * denial on re-admission lengthens the next cooldown.
+   * @param {Record<string, any>} account
+   * @param {string|null} model
+   * @param {number} [now] */
+  _modelDenied(account, model, now = Date.now()) {
+    const entry = this.modelDenial(account, model);
+    if (!entry?.until) return false;
+    if (now < entry.until) return true;
+    entry.until = null;
+    console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" cooldown for model ${entry.model} expired; the next request re-checks it`);
+    return false;
+  }
+
+  /** Keep an account out of rotation for one model family its plan answered
+   * with "usage credits are required" (creditsRequiredRefusal). The plan still
+   * serves the other families, so only this one is barred. Extends a hold,
+   * never shortens it. Returns the expiry timestamp, or null when there is
+   * nothing to hold.
+   * @param {number} index
+   * @param {string|null} model  the refused model
+   * @param {{ reason?: 'not-in-plan'|'allowance-spent', detail?: string|null }} [refusal] */
+  markFamilyRefused(index, model, { reason = 'not-in-plan', detail = null } = {}) {
+    const account = this.accounts[index];
+    if (!account || !model) return null;
+    const family = modelFamily(model);
+    const key = family === 'other' ? model : family;
+    const records = account.familyRefusals;
+    const prior = records[key];
+    const now = Date.now();
+    // Higher resolution than the wall clock so two accounts armed in the
+    // same millisecond still re-check in the order their refusals arrived.
+    const armedAt = performance.timeOrigin + performance.now();
+    const hold = FAMILY_REFUSAL_HOLD_SECONDS[reason] ?? FAMILY_REFUSAL_HOLD_SECONDS['not-in-plan'];
+    const until = Math.max(prior?.until || 0, now + hold * 1000);
+    if (!prior && Object.keys(records).length >= MAX_FAMILY_REFUSALS) {
+      const oldest = Object.keys(records).filter(k => records[k].family === 'other')
+        .sort((a, b) => records[a].armedAt - records[b].armedAt)[0];
+      if (oldest != null) delete records[oldest];
+    }
+    records[key] = {
+      family, model, reason, detail: detail || prior?.detail || null,
+      since: prior?.since ?? now, count: (prior?.count || 0) + 1, until,
+      armedAt, epoch: ++account.familyRefusalEpoch,
+    };
+    return until;
+  }
+
+  /** Move existing holds to the back of the re-check order without extending them.
+   * @param {Record<string, any>} account
+   * @param {...(string|null)} models */
+  deferFamilyRecheck(account, ...models) {
+    const now = Date.now();
+    const armedAt = performance.timeOrigin + performance.now();
+    for (const model of models) {
+      const entry = this.familyRefusal(account, model);
+      if (entry?.until && entry.until > now) entry.armedAt = armedAt;
+    }
+  }
+
+  /** A served request sent after the last refusal proves the plan serves it.
+   * @param {Record<string, any>} account
+   * @param {string|null} model
+   * @param {number} epoch  the familyRefusalEpoch at dispatch */
+  clearFamilyRefused(account, model, epoch) {
+    if (!model || this.accounts[account?.index] !== account) return;
+    const entry = this.familyRefusal(account, model);
+    if (!entry || !(epoch >= entry.epoch)) return;
+    delete account.familyRefusals[entry.family === 'other' ? model : entry.family];
+    const label = entry.family === 'other' ? safeLine(model, 64) : familyLabel(entry.family);
+    console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" served ${label}; it is back in rotation for it`);
+  }
+
+  /** The refusal recorded for `model`'s family on `account`, or null.
+   * @param {Record<string, any>|undefined} account
+   * @param {string|null} model
+   * @returns {FamilyRefusal|null} */
+  familyRefusal(account, model) {
+    const family = modelFamily(model);
+    return (model && account?.familyRefusals?.[family === 'other' ? model : family]) || null;
+  }
+
+  /** True while `account` sits out `model`'s family (see markFamilyRefused).
+   * Expiry is consumed lazily; the entry stays until a served request clears
+   * it, so status still says why the next request re-checks.
+   * @param {Record<string, any>|undefined} account
+   * @param {string|null} model
+   * @param {number} [now] */
+  _familyRefused(account, model, now = Date.now()) {
+    const entry = this.familyRefusal(account, model);
+    if (!entry?.until) return false;
+    if (now < entry.until) return true;
+    entry.until = null;
+    const label = entry.family === 'other' ? safeLine(model, 64) : familyLabel(entry.family);
+    console.log(`[TeamClaude] Account "${safeLine(account?.name, 64)}" hold for ${label} (usage credits required) expired; the next request re-checks it`);
+    return false;
+  }
+
+  /** Record a Codex plan tier. Which models a plan serves depends on the plan,
+   * so a change forgets every model denial learned under the old one.
+   * @param {Record<string, any>} account
+   * @param {string} plan */
+  _setPlanType(account, plan) {
+    const next = safeLine(plan, 64);
+    const prior = account.quota.planType;
+    account.quota.planType = next;
+    if (prior && prior !== next && account.modelDenials?.size) {
+      console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" plan changed from ${safeLine(prior, 64)} to ${next}; re-admitting the models it refused`);
+      account.modelDenials.clear();
+    }
   }
 
   /** Keep an account whose own routing proxy failed out of automatic rotation
@@ -1053,6 +2135,69 @@ export class AccountManager {
     account.credentialRejections = 0;
   }
 
+  /**
+   * Exclude an account whose upstream billing refused a request. A key with a
+   * `credit` setting is held until its credit cycle renews (outside the grace
+   * period at the cycle's start, see CREDIT_RENEWAL_GRACE_MS); any other
+   * account backs off along BILLING_REJECTION_COOLDOWNS_MS. A refusal while a
+   * hold is live was sent before it (or pinned past it), so it neither
+   * lengthens the back-off nor logs again. Returns the hold's end.
+   * @param {number} index
+   * @param {number} [now]
+   * @returns {number|null}
+   */
+  markBillingRejected(index, now = Date.now()) {
+    const account = this.accounts[index];
+    if (!account) return null;
+    const live = account.billingRejectedUntil != null && account.billingRejectedUntil > now;
+    const name = safeLine(account.name, 64);
+    const cfg = account.creditConfig;
+    const cycle = cfg ? cycleBounds(cfg.anchorDay, now) : null;
+    if (cycle && now - cycle.start >= CREDIT_RENEWAL_GRACE_MS) {
+      const was = account.billingHold;
+      account.billingRejectedUntil = cycle.end;
+      account.billingHold = 'credit';
+      if (!live || was !== 'credit') {
+        console.error(`[TeamClaude] Account "${name}": upstream billing refused usage; its credit is spent until the cycle renews. Held until ${new Date(cycle.end).toISOString()} (re-enable the account to retry sooner).`);
+      }
+      return cycle.end;
+    }
+    if (!live) account.billingRejections = (account.billingRejections || 0) + 1;
+    const steps = BILLING_REJECTION_COOLDOWNS_MS;
+    const ms = steps[Math.min(Math.max(account.billingRejections, 1), steps.length) - 1];
+    account.billingRejectedUntil = Math.max(live ? (account.billingRejectedUntil ?? 0) : 0, now + ms);
+    account.billingHold = 'cooldown';
+    if (!live) {
+      const after = ms < 60 * 60_000 ? `${Math.round(ms / 60_000)} minutes` : `${Math.round(ms / (60 * 60_000))} hour${ms === 60 * 60_000 ? '' : 's'}`;
+      console.error(`[TeamClaude] Account "${name}": upstream billing refused usage; check billing or purchase credits. Retrying after ${after}.`);
+    }
+    return account.billingRejectedUntil;
+  }
+
+  /** Allow an account to retry after billing has been repaired, and start
+   * the back-off over from its shortest step.
+   * @param {number} index */
+  clearBillingRejected(index) {
+    const account = this.accounts[index];
+    if (!account) return;
+    account.billingRejectedUntil = null;
+    account.billingHold = null;
+    account.billingRejections = 0;
+  }
+
+  /** Expiry is consumed lazily. The refusal count is kept: the next refusal
+   * after a hold lapses is the next one in a row.
+   * @param {number} index
+   * @param {number} [now] */
+  isBillingRejected(index, now = Date.now()) {
+    const account = this.accounts[index];
+    if (!account?.billingRejectedUntil) return false;
+    if (account.billingRejectedUntil > now) return true;
+    account.billingRejectedUntil = null;
+    account.billingHold = null;
+    return false;
+  }
+
   /** True while an account is in its routing-failure cooldown; expiry is
    * consumed lazily, as the entitlement cooldown's is.
    * @param {Record<string, any>|undefined} account
@@ -1085,15 +2230,22 @@ export class AccountManager {
    * `sessionId` because it is one for every request that names no conversation,
    * and because the affinity it drives is the same affinity it always was.
    */
-  getActiveAccount(exclude = null, model = null, advisorModel = null, sessionId = null, provider = DEFAULT_PROVIDER, decision = null) {
+  getActiveAccount(exclude = null, model = null, advisorModel = null, sessionId = null, provider = DEFAULT_PROVIDER, decision = null, { reserve = false } = {}) {
     // Selection reads this.currentIndex as "where the fleet is". With more than
     // one provider that is a single slot for several fleets, so a request whose
     // provider does not own it borrows the slot for the walk and hands it back.
     //
-    // With one provider `borrowed` is always false, so the `providerCursors`
-    // entry this method writes has no reader at all. Its one reader is the
-    // `providerCursors.get(provider)` inside `if (borrowed)`, which only a
-    // borrowed walk reaches.
+    // When every request's provider owns the slot, `borrowed` is always false,
+    // the re-seed below never runs, and nothing reads the `providerCursors`
+    // entry this method writes. For a provider that does not own the slot the
+    // entry is read three times over: by the re-seed; by
+    // `_currentIndexForProvider`, which status's `currentAccounts`,
+    // `currentIndexes` and route targets, the TUI's ► in a mixed fleet,
+    // `releasePins` and `_unstrandCursor` go by; and by the session-reset
+    // switch on a poll or under a manual choice, which, when the entry names
+    // one of that provider's own accounts, weighs that provider's resets
+    // against it and moves only the entry (`_switchOnSessionReset`). It names
+    // an account by position, so removeAccount renumbers it.
     const owner = providerOf(this.accounts[this.currentIndex]);
     const borrowed = !!this.accounts.length && owner !== provider;
     const saved = this.currentIndex;
@@ -1120,7 +2272,7 @@ export class AccountManager {
     // upstream round trip, by which time another request has selected.
     this._selectionDecision = decision;
     try {
-      const excluded = this._excludeOtherProviders(exclude, provider);
+      const excluded = this._excludeReserve(this._excludeOtherProviders(exclude, provider), reserve);
       // Settled once, here, rather than in the walks: session distribution and
       // the untagged spread select on the advisor model as well, so a check
       // inside _select alone would miss exactly the configurations that spread.
@@ -1128,8 +2280,9 @@ export class AccountManager {
       // was routed on. Announced by a first attempt only: a retry's exclusions
       // shrink both sets, so its counts describe that request and not the fleet.
       const first = !(/** @type {Set<number>|null} */ (exclude)?.size);
-      routedAdvisor = this._advisorForSelection(excluded, model, advisorModel, first);
-      account = this._pickActiveAccount(excluded, model, routedAdvisor, sessionId);
+      const uncapped = this._withoutAdvisorCapped(excluded, model, advisorModel);
+      routedAdvisor = this._advisorForSelection(uncapped, model, advisorModel, first);
+      account = this._pickActiveAccount(uncapped, model, routedAdvisor, sessionId);
     } finally {
       this._selectingProvider = null;
       this._selectionDecision = null;
@@ -1176,7 +2329,10 @@ export class AccountManager {
       const scope = this._cursorKey(model, null, provider);
       const excluded = /** @type {Set<number>|null} */ (exclude);
       if (this._extraUsage.has(scope) && ((!account && !excluded?.size) || (account && this._isAvailable(account, model)))) {
-        this._endFallback(scope, account ? `Quota headroom is back on "${safeLine(account.name, 64)}"` : null);
+        for (const e of [...this._extraUsage.get(scope).values()]) {
+          if (account && e.preferred && !this._isAvailable(e.account, model)) continue;
+          this._endFallback(scope, account ? `Quota headroom is back on "${safeLine(account.name, 64)}"` : null, e.account);
+        }
       }
       this._sweepFallback();
       this._unstrandCursor(provider);
@@ -1204,7 +2360,8 @@ export class AccountManager {
    * names — so no other cursor behaviour changes, and to the account being
    * unavailable for ANY model, so an account barred only for one family keeps
    * the cursor (#276). The destination is what rotation would pick for general traffic,
-   * through the same helpers selectActiveAccount uses.
+   * through the same helpers selectActiveAccount uses: the preferred pool's
+   * pick where the extra-usage preference applies.
    *
    * @param {string} provider
    */
@@ -1212,8 +2369,19 @@ export class AccountManager {
     const idx = this._currentIndexForProvider(provider);
     const parked = idx != null ? this.accounts[idx] : null;
     if (!parked || this._isAvailable(parked)) return;
-    if (!parked.allowExtraUsage && ![...this._extraUsage.values()].some(e => e.account === parked)) return;
-    const best = /** @type {Record<string, any>|null} */ (this._pickBestAvailable(this._excludeOtherProviders(null, provider), null));
+    if (this._manualSelection(null, null, null, provider)?.account === parked) return;
+    if (!parked.allowExtraUsage && ![...this._extraUsage.values()].some(episodes => episodes.has(parked))) return;
+    const partition = this._excludeOtherProviders(null, provider);
+    const extra = this._preferredExtraUsage(partition, null, null, provider);
+    if (extra && !extra.has(parked.index)) return;
+    // Where the preference applies, general traffic goes to its pool rather
+    // than to the best account that can serve normally (previewRouteIndex
+    // reads it the same way). Asked of _pickBestAvailable alone, a status
+    // read moved the cursor to an API key, and logged the switch, while the
+    // next request went to a preferred subscription.
+    const best = /** @type {Record<string, any>|null} */ (extra
+      ? this._pickFallback(extra, null, provider, null, true)?.account ?? null
+      : this._pickBestAvailable(partition, null));
     if (!best) return;
     // The shared slot is this provider's only when it names one of its own
     // accounts; otherwise the provider's cursor is its own entry, and moving
@@ -1248,8 +2416,9 @@ export class AccountManager {
   onExtraUsage(index) {
     const account = this.accounts[index];
     if (!account) return false;
-    for (const e of this._extraUsage.values()) {
-      if (e.account !== account || !e.paid) continue;
+    for (const episodes of this._extraUsage.values()) {
+      const e = episodes.get(account);
+      if (!e?.paid) continue;
       if (this._maxUtilization(account, e.model) >= 1) return true;
       const spend = /** @type {{ usedMinor?: number } | null} */ (account.quota.spend);
       if ((spend?.usedMinor || 0) > e.usedMinorAt) return true;
@@ -1258,28 +2427,43 @@ export class AccountManager {
   }
 
   /**
-   * Record a fallback pick as its scope's episode and announce it once: on the
-   * first pick, on a change of account, and on the step from free quota to
-   * paid. Returns true when the fleet's position in the scope changed — a
-   * selection then starts its ramp; a hop (`hopOnly`) never does, and a hop
-   * onto the account a selection already rests on records nothing.
+   * Record an account's fallback episode within its scope. Announce the first
+   * pick, a change to an account without an active episode, or the step from
+   * free quota to paid. Interleaved conversations reuse active episodes, so
+   * returning to one does not announce it or restart its ramp.
+   *
+   * Returns true when a selection should start its ramp. A hop (`hopOnly`)
+   * never starts a ramp, and a hop onto an episode already confirmed by
+   * selection records nothing.
    *
    * @param {string} scope
    * @param {{ account: Record<string, any>, paid: boolean }} pick
    * @param {string|null} model
    * @param {boolean} hopOnly
+   * @param {string|null} [advisorModel]
+   * @param {boolean} [preferred]
    */
-  _noteFallback(scope, { account, paid }, model, hopOnly) {
-    const prev = this._extraUsage.get(scope);
-    const moved = !prev || prev.account !== account || prev.paid !== paid;
+  _noteFallback(scope, { account, paid }, model, hopOnly, advisorModel = null, preferred = false) {
+    const episodes = this._extraUsage.get(scope) ?? new Map();
+    const prev = episodes.get(account);
+    const advisors = prev?.advisors ?? new Map();
+    const advisor = preferred ? advisorModel : null;
+    advisors.set(this._cursorKey(model, advisor, providerOf(account)), advisor);
+    if (prev) prev.preferred = preferred;
+    for (const [previous, episode] of episodes) {
+      const permitted = previous.allowExtraUsage && previous.preferExtraUsage;
+      if (previous !== account && (!episode.preferred || !permitted)) episodes.delete(previous);
+    }
+    const moved = !prev || prev.paid !== paid;
     if (!moved && (hopOnly || !prev.hopOnly)) return false;
-    this._extraUsage.set(scope, {
-      account, paid, hopOnly, model, provider: providerOf(account),
+    episodes.set(account, {
+      account, paid, hopOnly, model, provider: providerOf(account), advisors, preferred,
       // The month's spend when billing began, kept across a hop that a later
       // selection confirms: a rise since then marks the account as billing
       // even while its utilization reads under 100%.
       usedMinorAt: !moved ? prev.usedMinorAt : (/** @type {{ usedMinor?: number } | null} */ (account.quota.spend)?.usedMinor || 0),
     });
+    this._extraUsage.set(scope, episodes);
     // A scope first reached by a hop is already announced; the fleet only
     // moves there now, so it ramps quietly.
     if (!moved) return true;
@@ -1289,6 +2473,10 @@ export class AccountManager {
       console.log(paid
         ? `[TeamClaude] Failover hop onto "${name}" on extra usage (paid overage)${where}`
         : `[TeamClaude] Failover hop onto "${name}" — past its switch threshold, but with free quota left${where}`);
+    } else if (preferred) {
+      console.log(paid
+        ? `[TeamClaude] Routing to "${name}" on extra usage (paid overage)${where}`
+        : `[TeamClaude] Routing to "${name}" on included quota past its switch threshold${where}`);
     } else {
       console.log(paid
         ? `[TeamClaude] No account has quota left${where} — routing to "${name}" on extra usage (paid overage)`
@@ -1298,23 +2486,53 @@ export class AccountManager {
   }
 
   /**
-   * End the episode in `scope`, unstranding the cursor first while the entry
-   * still says the fallback parked it. `headroom` names what ended it in the
-   * log line; null ends it quietly (nothing can serve at all, or the account
-   * is gone), so the next episode is announced afresh.
+   * End the account's episode in `scope`, unstranding the cursor first while
+   * the entry still says the fallback parked it. `headroom` names what ended
+   * it in the log line; null ends it quietly (nothing can serve at all, or the
+   * account is gone), so the next episode is announced afresh.
    * @param {string} scope
    * @param {string|null} headroom
+   * @param {Record<string, any>} account
    */
-  _endFallback(scope, headroom) {
-    const e = this._extraUsage.get(scope);
+  _endFallback(scope, headroom, account) {
+    const episodes = this._extraUsage.get(scope);
+    const e = episodes?.get(account);
     if (!e) return;
     if (this.accounts[e.account.index] === e.account) this._unstrandCursor(e.provider);
-    this._extraUsage.delete(scope);
+    episodes.delete(account);
+    if (!episodes.size) this._extraUsage.delete(scope);
     if (!headroom) return;
     const where = this._scopeLabel(e.model);
     console.log(e.paid
       ? `[TeamClaude] ${headroom} — leaving extra usage${where}`
       : `[TeamClaude] ${headroom} — "${safeLine(e.account.name, 64)}" no longer serves past its switch threshold${where}`);
+  }
+
+  /**
+   * Whether a preferred episode whose account is under a 429 hold is still one
+   * the preference would be spending on once the hold ends, so the sweep can
+   * keep it rather than end it and announce and ramp it again a few seconds
+   * later (_sweepFallback).
+   *
+   * Needed because a throttled account has no fallbackTier, so for the length
+   * of the hold _preferredFallbackCandidates cannot name it. This asks the
+   * same spending order without that one gate: the account still has both
+   * keys, no subscription can serve normally, and, for a paid episode, no
+   * subscription has included quota left past its threshold. Any other reason
+   * the account cannot serve (disabled, capped, cordoned, error) answers false
+   * and the episode ends as it would without the preference.
+   *
+   * @param {{ account: Record<string, any>, paid: boolean, model: string|null }} episode
+   * @param {Set<number>|null} exclude
+   * @param {string|null} advisorModel
+   * @returns {boolean} */
+  _throttledPreferencePermitted(episode, exclude, advisorModel) {
+    const { account, paid, model } = episode;
+    if (!account.allowExtraUsage || !account.preferExtraUsage) return false;
+    // fallbackTier returns null during a throttle, even for an authorised episode.
+    if (this.unavailableReason(account, model, advisorModel) !== 'throttled') return false;
+    return !this.accounts.some(a => !exclude?.has(a.index) && isSubscriptionAccount(a)
+      && (this._isAvailable(a, model, advisorModel) || (paid && this.fallbackTier(a, model, advisorModel) === 'free')));
   }
 
   /**
@@ -1325,13 +2543,39 @@ export class AccountManager {
    * selection: an episode used to end only when a later request for the SAME
    * scope walked past it, so a paid account whose window had reset kept its
    * "billing" mark until traffic for that model happened to return.
+   *
+   * An explicit manual fallback, extra-usage preference or usable session pin
+   * can keep an episode active while another account has normal capacity.
    */
   _sweepFallback() {
-    for (const [scope, e] of [...this._extraUsage.entries()]) {
-      if (this.accounts[e.account.index] !== e.account) { this._extraUsage.delete(scope); continue; }
-      const partition = this._excludeOtherProviders(null, e.provider);
-      if (this.accounts.some(a => !partition?.has(a.index) && this._isAvailable(a, e.model))) {
-        this._endFallback(scope, 'Quota headroom is back');
+    /** @type {ReturnType<SessionTracker['livePins']> | null} */
+    let pins = null;
+    for (const [scope, episodes] of this._extraUsage) {
+      for (const e of [...episodes.values()]) {
+        if (this.accounts[e.account.index] !== e.account) {
+          episodes.delete(e.account);
+          if (!episodes.size) this._extraUsage.delete(scope);
+          continue;
+        }
+        const partition = this._excludeOtherProviders(null, e.provider);
+        const needed = [...e.advisors.values()].some(advisor => {
+          const manual = this._manualSelection(partition, e.model, advisor, e.provider);
+          if (manual?.fallback && manual.account === e.account) return true;
+          const extra = this._preferredExtraUsage(partition, e.model, advisor, e.provider);
+          if (extra && !extra.has(e.account.index)) return true;
+          const held = this._throttledPreferencePermitted(e, partition, advisor);
+          if (this.distributeSessions && e.preferred
+              && (held || this._preferredFallbackTier(e.account, partition, e.model, advisor, e.provider))
+              && !this._pinnedAccountForModel(e.model, advisor)
+              && !this._preemptedBy(e.account, e.model, advisor, partition)) {
+            pins ??= this.sessionTracker.livePins();
+            if (pins.some(pin => pin.idx === e.account.index)) return true;
+          }
+          if (e.preferred && e.paid && this.accounts.some(a => !partition?.has(a.index)
+              && isSubscriptionAccount(a) && this.fallbackTier(a, e.model, advisor) === 'free')) return false;
+          return !this.accounts.some(a => !partition?.has(a.index) && this._isAvailable(a, e.model));
+        });
+        if (!needed) this._endFallback(scope, 'Quota headroom is back', e.account);
       }
     }
   }
@@ -1348,8 +2592,8 @@ export class AccountManager {
    * Same candidate set as a real selection: the request's own exclusions, the
    * provider partition, the expiry band. Returns the account or null.
    */
-  pickAlternate(exclude, model = null, advisorModel = null, provider = DEFAULT_PROVIDER) {
-    const excluded = this._excludeOtherProviders(exclude, provider);
+  pickAlternate(exclude, model = null, advisorModel = null, provider = DEFAULT_PROVIDER, { reserve = false } = {}) {
+    let excluded = this._withoutAdvisorCapped(this._excludeReserve(this._excludeOtherProviders(exclude, provider), reserve), model, advisorModel);
     // The fallback as a last resort, through the same pure picker the
     // selection walk uses: a 429/5xx hop off a probed, spent account would
     // otherwise end the request in a 429 while an account that can still serve
@@ -1365,9 +2609,27 @@ export class AccountManager {
     // this one request and not the fleet.
     const reach = advisorModel && this.advisorEligibility === 'prefer'
       ? this._advisorReach(excluded, model, advisorModel) : null;
-    const normal = this._pickBestAvailable(excluded, model, reach && reach.eligible < reach.of ? null : advisorModel);
+    // Under 'strict' the advisor is set aside, as selection does, only when no
+    // account can serve it, tried ones included; its family's cap still binds.
+    // A fleet that cannot serve the request at all keeps the advisor, so the
+    // paid fallback honors the advisor's route.
+    let unserved = false;
+    if (advisorModel && this.advisorEligibility !== 'prefer') {
+      const partition = this._excludeOtherProviders(null, provider);
+      const fleet = this._advisorReach(this._withoutAdvisorCapped(partition, model, advisorModel), model, advisorModel);
+      unserved = fleet.of > 0 && fleet.eligible === 0;
+    }
+    if (unserved) {
+      const capped = this.accounts
+        .filter(a => !excluded?.has(a.index) && this._familyCapExceeded(a, advisorModel))
+        .map(a => a.index);
+      if (capped.length) excluded = new Set([...(excluded ?? []), ...capped]);
+    }
+    const selectedAdvisor = (reach && reach.eligible < reach.of) || unserved ? null : advisorModel;
+    const extra = this._preferredExtraUsage(excluded, model, selectedAdvisor, provider);
+    const normal = this._pickBestAvailable(extra ?? excluded, model, selectedAdvisor);
     if (normal) return normal;
-    const pick = this._pickFallback(excluded, model, provider);
+    const pick = this._pickFallback(extra ?? excluded, model, provider, selectedAdvisor, !!extra);
     if (!pick) return null;
     // A paid hop must not bill silently, yet it is still a detour: no cursor,
     // no ramp. So it only records the scope's episode — bookkeeping that feeds
@@ -1376,8 +2638,32 @@ export class AccountManager {
     // later real selection that the fleet has not moved there yet, so that
     // selection still starts its ramp (see _selectFallback); the hop itself
     // routes exactly as it would without this block.
-    this._noteFallback(this._cursorKey(model, null, provider), pick, model, true);
+    const preferred = this._preferredFallbackCandidates(excluded, model, selectedAdvisor, provider).includes(pick.account);
+    this._noteFallback(this._cursorKey(model, null, provider), pick, model, true, selectedAdvisor, preferred);
     return pick.account;
+  }
+
+  /**
+   * Widen a request's exclude set to every last-resort account
+   * (accounts[].afterResets), unless `reserve` says the request may use them.
+   * The server opens the reserve for one request once the rest of the pool has
+   * turned it away and the reset redeemer has had its chance, so a banked reset
+   * is spent before the reserve is. Expressed as exclusion for the reason the
+   * provider partition is: everything downstream already reads `exclude`.
+   *
+   * Returns the caller's own set untouched when nothing needs excluding.
+   *
+   * @param {*} exclude  a set or null, loosely typed like _excludeOtherProviders
+   * @param {boolean} reserve
+   * @returns {*}
+   */
+  _excludeReserve(exclude, reserve) {
+    if (reserve) return exclude;
+    const held = this.accounts.filter(a => a.afterResets && !exclude?.has(a.index));
+    if (held.length === 0) return exclude;
+    const combined = new Set(exclude || []);
+    for (const account of held) combined.add(account.index);
+    return combined;
   }
 
   /**
@@ -1481,6 +2767,43 @@ export class AccountManager {
     return { eligible, of };
   }
 
+  /**
+   * `exclude`, widened by the accounts whose cap bars the advisor model's family,
+   * while another account can still serve the request.
+   *
+   * capBars and availability hold the advisor's family cap only on paths that
+   * still carry the advisor, and several set it aside: `advisorEligibility:
+   * "prefer"`, its 429 hop, and the walk by request model alone. The advisor call
+   * then runs on whichever account was chosen and can cross that account's cap,
+   * so selection stays off such an account in either mode (#628).
+   *
+   * A preference, not a refusal: when no other account can serve the request the
+   * set is returned as it came, and the request is routed by its main model as
+   * before. Accounts with no `maxUsage` or `maxSpend`, and requests that declare
+   * no advisor, are untouched.
+   *
+   * @param {Set<number>|null} exclude
+   * @param {*} model  loosely typed, like the availability checks it feeds
+   * @param {*} advisorModel
+   * @returns {*} a set, or null, loosely typed like _excludeOtherProviders
+   */
+  _withoutAdvisorCapped(exclude, model, advisorModel) {
+    if (!advisorModel) return exclude;
+    const held = [];
+    const capped = [];
+    let another = false;
+    for (const account of this.accounts) {
+      if (exclude?.has(account.index)) continue;
+      const advisor = this._advisorOn(account, advisorModel);
+      // Even the executor-only walk must not retry a known advisor refusal.
+      if (advisor && this._familyRefused(account, advisor)) held.push(account.index);
+      else if (advisor && this._familyCapExceeded(account, advisor)) capped.push(account.index);
+      else if (this._isAvailable(account, model, null)) another = true;
+    }
+    const barred = another ? [...held, ...capped] : held;
+    return barred.length ? new Set([...(exclude ?? []), ...barred]) : exclude;
+  }
+
   /** Apply the `advisorEligibility` setting; safe on every config reload.
    *  @param {unknown} setting */
   setAdvisorEligibility(setting) {
@@ -1507,6 +2830,16 @@ export class AccountManager {
     // The empty set marks this call as a request's, since a poll hands none.
     // Allocated fresh: a set handed out once is one a later reader could add to.
     this.refreshExpiredQuotas(model, this.expiryRouting.enabled ? (exclude ?? new Set()) : exclude, advisorModel);
+    // A conversation already on a cordoned account stays there: a cordon takes
+    // no new conversation, and keeps what is running. In every distribution
+    // mode, since a pin is recorded in every mode. A manual route pin to
+    // another account still wins, as it does over affinity below; one to the
+    // cordoned account itself cannot take new work, and keeps what it has.
+    const routePin = sessionId ? this._pinnedAccountForModel(model, advisorModel) : null;
+    if (sessionId && (!routePin || routePin.cordoned)) {
+      const kept = this._keepOnCordoned(sessionId, exclude, model, advisorModel);
+      if (kept) return kept;
+    }
     // Session-affinity distribution (opt-in): keep a conversation on its pinned
     // account for cache reuse, and route a new one to the least-loaded account.
     // The unit is the conversation rather than the client session because one
@@ -1518,7 +2851,7 @@ export class AccountManager {
     // nothing eligible is found (e.g. the whole tier is exhausted).
     if (sessionId && !this._pinnedAccountForModel(model, advisorModel)) {
       if (this.distributeSessions) {
-        const acc = this._selectForSession(sessionId, exclude, model, advisorModel);
+        const acc = this._selectForSession(sessionId, exclude, model, advisorModel, false);
         if (acc) return acc;
       } else if (this._isDrainingSession(sessionId)) {
         // Distribution was just turned off. Sessions that already existed keep
@@ -1527,6 +2860,17 @@ export class AccountManager {
         const acc = this._selectDrainingSession(sessionId, exclude, model, advisorModel);
         if (acc) return acc;
       }
+    }
+    const provider = this._selectingProvider ?? DEFAULT_PROVIDER;
+    const pinned = this._pinnedAccountForModel(model, advisorModel);
+    const eligiblePin = pinned && !exclude?.has(pinned.index) && this._isAvailable(pinned, model, advisorModel);
+    const manual = this._manualSelection(exclude, model, advisorModel, provider);
+    if (!eligiblePin && manual?.fallback) return this._activateFallback(manual, exclude, model, provider, advisorModel);
+    const extra = this._preferredExtraUsage(exclude, model, advisorModel, provider);
+    if (extra) return this._selectFallback(extra, model, advisorModel, true, exclude);
+    if (sessionId && this.distributeSessions && !pinned) {
+      const account = this._pickLeastLoaded(exclude, model, advisorModel);
+      if (account) return account;
     }
     // An untagged request has no session to pin, so the walk below rests every
     // one of them on the current account. Spread them too, on their own cursor.
@@ -1537,15 +2881,19 @@ export class AccountManager {
     if (advisorModel) {
       const account = this._select(exclude, model, advisorModel, false);
       if (account) return account;
-      // Throttled so a busy advisor session doesn't flood the activity log.
-      if (Date.now() >= (this._advisorDegradeLogAt || 0)) {
-        this._advisorDegradeLogAt = Date.now() + 60_000;
-        // The model names come out of the client's request body, so they are
-        // stripped before reaching the log (see safe-text.js).
-        console.log(`[TeamClaude] No account eligible for advisor model "${safeLine(advisorModel, 64)}" — routing by request model only`);
-      }
     }
-    return this._select(exclude, model, null, true);
+    const degraded = this._select(exclude, model, null, true);
+    // Said after the walk, so the line can say how it ended: "routing by request
+    // model only" ahead of a walk that finds nobody sends the operator after the
+    // wrong cause of the 429 that follows (#628).
+    // Throttled so a busy advisor session doesn't flood the activity log.
+    if (advisorModel && Date.now() >= (this._advisorDegradeLogAt || 0)) {
+      this._advisorDegradeLogAt = Date.now() + 60_000;
+      // The model names come out of the client's request body, so they are
+      // stripped before reaching the log (see safe-text.js).
+      console.log(`[TeamClaude] No account eligible for advisor model "${safeLine(advisorModel, 64)}" — ${degraded ? 'routing by request model only' : 'and no account is available for the request model either, so no account was selected'}`);
+    }
+    return degraded;
   }
 
   /** The selection walk getActiveAccount runs: manual pin → current account →
@@ -1567,7 +2915,7 @@ export class AccountManager {
     // status change — the account stays healthy for the next request.
     // We just learned a probed account's weekly quota — re-evaluate which
     // account is best now that its limit is known.
-    if (current && current.requalify) {
+    if (current && current.requalify && current !== this._manualAccount) {
       // Consume the flag on the final pass; the advisor-constrained pass leaves
       // it set unless it actually switches, so the requalification isn't lost
       // when that pass comes up empty and selection degrades.
@@ -1602,7 +2950,8 @@ export class AccountManager {
         if (!next || next.index === current.index) this._noteHeldRollover(current, model, advisorModel, exclude);
         if (next) return next;
       }
-      const betterExists = this._preemptedBy(current, model, advisorModel, exclude);
+      const betterExists = this._preemptedBy(current, model, advisorModel, exclude)
+        || this._soonerResetPreemptor(current, model, advisorModel, exclude);
       if (betterExists) return this._selectNext(exclude, model, advisorModel);
       return current;
     }
@@ -1626,7 +2975,7 @@ export class AccountManager {
     // Only the final pass: the advisor-constrained one fails soft by design, and
     // spending money to honour an advisor's family is not a trade to make here.
     if (!allowProbe) return null;
-    return this._selectProbe(exclude, model) ?? this._selectFallback(exclude, model);
+    return this._selectProbe(exclude, model, advisorModel) ?? this._selectFallback(exclude, model, advisorModel);
   }
 
   /** Session-affinity selection (opt-in, issue #109). Honor a known session's
@@ -1681,7 +3030,7 @@ export class AccountManager {
     return candidates[cursor % candidates.length];
   }
 
-  _selectForSession(sessionId, exclude, model, advisorModel) {
+  _selectForSession(sessionId, exclude, model, advisorModel, allowPlacement = true) {
     // The pin is per governing bucket, and this request is bound by the
     // EXECUTOR's: one request goes to one account, so the executor's affinity is
     // what binds it and the advisor's model is a constraint on that choice
@@ -1711,24 +3060,42 @@ export class AccountManager {
       // Skipping writes nothing and destroys nothing, so a window that rolled
       // while this account was out of reach is still there to be found when
       // traffic returns to it.
-      if (!this._isAvailable(pinned, model, advisorModel) || exclude?.has(idx)) continue;
+      const fallback = this._preferredFallbackTier(pinned, exclude, model, advisorModel, this._selectingProvider ?? DEFAULT_PROVIDER);
+      if ((!this._isAvailable(pinned, model, advisorModel) && !fallback) || exclude?.has(idx)) continue;
       // Rollover preemption (expiry routing): this candidate rolled over its
       // governing window, so staying would burn the week it just gained while
       // sooner-expiring quota goes unspent — the only pressure-driven force on a
-      // pin, at one cache miss per pinned session per rollover. Asked of every
+      // pin unless a reclaim window is set (below), at one cache miss per pinned
+      // session per rollover. Asked of every
       // candidate rather than the bucket's pin alone, since a session sitting on
       // another family's account is just as stuck, and a rollover re-ranks so
       // that pressure picks the destination.
-      if (this.expiryRouting.enabled && this.expiryRouting.preempt
+      // Not asked of a pin the preference serves past its threshold, as the
+      // reclaim window below is not: the destination is picked among accounts
+      // that can serve normally, so the move took the conversation onto API
+      // capacity for good while the preference still named its subscription.
+      if (!fallback && this.expiryRouting.enabled && this.expiryRouting.preempt
           && this._pinRolledOver(sessionId, pinned, model)) {
-        const next = this._pickLeastLoaded(exclude, model, advisorModel);
+        // Whether to move is decided on the burndown score, so the placement
+        // scoring never changes which sessions lose their cache.
+        const next = this._pickLeastLoaded(exclude, model, advisorModel, 'decision');
         if (next && next.index !== idx) {
+          // Decided: under adaptive "pressure" only the destination is open, and
+          // that is a placement among the OTHER accounts, so the score can never
+          // hand the session back. A key inside the adaptiveDistribution block
+          // must not move a session in even or load mode, whose own pick already
+          // named the destination.
+          let dest = next;
+          if (this.distributionMode === 'adaptive' && this.scoring === 'pressure') {
+            const placed = this._pickLeastLoaded(new Set([...(exclude ?? []), idx]), model, advisorModel);
+            if (placed) dest = placed;
+          }
           // A fleet-wide rollover moves every session pinned to that account at
           // once, so the destination gets the same failover burst any other
           // switch would send it — pace it (issue #84).
-          this._beginRamp(next);
-          console.log(`[TeamClaude] Session pin on "${pinned.name}" released — its weekly window rolled over; re-routing to "${next.name}"`);
-          return next;
+          this._beginRamp(dest);
+          console.log(`[TeamClaude] Session pin on "${pinned.name}" released — its weekly window rolled over; re-routing to "${dest.name}"`);
+          return dest;
         }
         // The traffic did not move, so the observation is left where it is and
         // the next request asks again.
@@ -1739,25 +3106,136 @@ export class AccountManager {
       // still wins over a session's stickiness.
       const betterExists = this.accounts.some(a =>
         this._isAvailable(a, model, advisorModel) && !exclude?.has(a.index) && (a.priority || 0) < (pinned.priority || 0));
-      if (!betterExists) return pinned;
+      if (!betterExists) {
+        // A pin past its threshold that the preference may spend on: the turn
+        // stays where the conversation is. Only the episode is recorded, for
+        // the log line and `onExtraUsage`. Returning a pin never moves the
+        // cursor, here as above: with conversations on two preferred
+        // subscriptions a move per turn flipped `current` on every request
+        // and released the operator's manual switch each time. Nor does it
+        // ramp, since no traffic moved onto the account.
+        // The reclaim window below is not asked of such a pin: it is for a pin
+        // on an account that can serve normally.
+        if (fallback) {
+          this._noteFallback(this._cursorKey(model, null, this._selectingProvider ?? DEFAULT_PROVIDER),
+            { account: pinned, paid: fallback === 'paid' }, model, false, advisorModel, true);
+          return pinned;
+        }
+        // The reclaim window (expiryRouting.reclaimHours, off by default): the
+        // one case where pressure moves a pin that has not rolled. Asked last,
+        // of a pin every other rule would keep, so it never overrides one.
+        const reclaim = this._reclaimDestination(pinned, exclude, model, advisorModel);
+        if (!reclaim) return pinned;
+        // Paced like the rollover move above: every conversation pinned outside
+        // the band moves on its next request.
+        this._beginRamp(reclaim.account);
+        console.log(`[TeamClaude] Session pin on "${safeLine(pinned.name, 64)}" released — reclaim: the weekly quota of "${safeLine(reclaim.account.name, 64)}" expires in ${(reclaim.msLeft / 3600_000).toFixed(1)}h (expiryRouting.reclaimHours); re-routing to "${safeLine(reclaim.account.name, 64)}"`);
+        return reclaim.account;
+      }
     }
     // No pin was usable, so this is a placement. Placing is aiming: it takes no
     // reading, and the next request to find the pin here takes it.
-    return this._pickLeastLoaded(exclude, model, advisorModel);
+    return allowPlacement ? this._pickLeastLoaded(exclude, model, advisorModel) : null;
+  }
+
+  /**
+   * The reclaim window (expiryRouting.reclaimHours, #643): where a conversation
+   * resting on `pinned` should move so that weekly quota about to expire is
+   * spent, or null to leave it where it is. Null whenever the setting is off,
+   * which leaves the pin path exactly as it was.
+   *
+   * Expiry pressure places new conversations on the account about to lose its
+   * week and otherwise leaves a pinned one alone, so one long conversation
+   * elsewhere can let most of that week expire. Inside the window the operator
+   * names, such a pin becomes movable to an account A when all of these hold:
+   *
+   *   - `pinned` is outside the top pressure band for this request, so it is
+   *     measured as not worth spending now. Inside the band it stays, which is
+   *     also what holds a moved conversation on A.
+   *   - A is in that band on a measured pressure, at the priority of `pinned`.
+   *     The band only admits accounts available for this request (thresholds,
+   *     caps, routes, cordon, provider), and an account admitted for discovery,
+   *     with no reading, is not a reason to give up a cache.
+   *   - A's deadline (its governing weekly reset, or its end time when sooner:
+   *     the clock its pressure is priced on) is ahead, and within the window.
+   *   - A's deadline is sooner than the one `pinned` has ahead of it. A move is
+   *     therefore always toward the earlier deadline, and two accounts inside
+   *     the window cannot hand a conversation back and forth as each is drained
+   *     past the other, which a tolerance of 1 would otherwise allow.
+   *   - A and `pinned` are known to be one organization, unless
+   *     reclaimAcrossOrganizations is set: across organizations the move costs
+   *     the prompt cache and the thinking blocks, and unknown is not the same.
+   *   - fiveHourSoftMargin is not keeping new conversations off A.
+   *
+   * Among several such accounts the destination is the one placement would
+   * give a new conversation, were they the whole fleet.
+   *
+   * Reads only; the caller moves the conversation by returning the account,
+   * and the pin follows when the request is routed (recordSession), as for
+   * any other move.
+   *
+   * @param {Record<string, any>} pinned  available, and not outranked on priority
+   * @param {Set<number>|null} exclude
+   * @param {*} model  loosely typed, like the availability checks it feeds
+   * @param {*} advisorModel
+   * @returns {{ account: Record<string, any>, msLeft: number }|null}
+   */
+  _reclaimDestination(pinned, exclude, model, advisorModel) {
+    const routing = this.expiryRouting;
+    if (!routing?.enabled || !(routing.reclaimHours > 0)) return null;
+    const band = this._bandedCandidates(exclude, model, advisorModel);
+    // Also the answer when nothing was banded: a lone candidate, or no measured
+    // pressure anywhere, hands every candidate back, `pinned` among them.
+    if (band.includes(pinned)) return null;
+    const now = Date.now();
+    const windowMs = routing.reclaimHours * 3600_000;
+    const ownDeadline = this._rankingReset(pinned, model, now);
+    const soft = this._withoutFiveHourSoft(exclude, model, advisorModel);
+    const movable = band.filter(a => {
+      if ((a.priority || 0) !== (pinned.priority || 0) || soft?.has(a.index)) return false;
+      if (this._pressureVariant(a, model, now).kind !== 'known') return false;
+      const deadline = this._rankingReset(a, model, now);
+      if (!deadline || deadline <= now || deadline - now > windowMs) return false;
+      if (ownDeadline && ownDeadline > now && ownDeadline <= deadline) return false;
+      return routing.reclaimAcrossOrganizations || sameOrg(a, pinned) === true;
+    });
+    if (!movable.length) return null;
+    const others = this.accounts.filter(a => !movable.includes(a)).map(a => a.index);
+    const account = movable.length === 1
+      ? movable[0]
+      : this._pickLeastLoaded(new Set([...(exclude ?? []), ...others]), model, advisorModel);
+    if (!account || !movable.includes(account)) return null;
+    return { account, msLeft: /** @type {number} */ (this._rankingReset(account, model, now)) - now };
   }
 
   /** Where a new session goes, per the configured distribution mode. Adaptive
    * scores the tier by remaining credit and congestion; even (the original)
-   * spreads by active-session count. */
-  _pickLeastLoaded(exclude = null, model = null, advisorModel = null) {
+   * spreads by active-session count; load spreads by the requests each account
+   * carried in the last LOAD_WINDOW_MS, with the even keys as tie-breaks.
+   * `purpose` is 'placement' (a new session, or the destination of a move already
+   * decided) or 'decision' (whether a pinned session moves at all).
+   * @param {Set<number>|null} [exclude]
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
+   * @param {'placement'|'decision'} [purpose]
+   * @returns {Record<string, any>|null} */
+  _pickLeastLoaded(exclude = null, model = null, advisorModel = null, purpose = 'placement') {
+    if (this.distributionMode === 'load') {
+      return this._pickLeastLoadedEven(exclude, model, advisorModel, { byRequests: true });
+    }
     if (this.distributionMode === 'adaptive') {
-      const picked = this._pickAdaptive(exclude, model, advisorModel);
+      // A preference about where new work goes, so whether a pinned session
+      // moves never reads it; the destination of a decided move does. Ahead of
+      // the band, which could otherwise narrow to the account being avoided.
+      const held = purpose === 'placement' ? this._withoutFiveHourSoft(exclude, model, advisorModel) : exclude;
+      const picked = this._pickAdaptive(held, model, advisorModel, purpose);
       // Adaptive can legitimately score every candidate at zero — the whole
       // tier is inside its reserve — and that is not a reason to refuse a
       // request. Fall through to the even walk, which still returns the least
       // loaded of them, and let the switch threshold be what actually takes an
       // account out of rotation.
       if (picked) return picked;
+      return this._pickLeastLoadedEven(held, model, advisorModel);
     }
     return this._pickLeastLoadedEven(exclude, model, advisorModel);
   }
@@ -1814,8 +3292,19 @@ export class AccountManager {
     return this.sessionTracker.activeCountFor(account.index, now) + (account.inFlight || 0);
   }
 
-  _pickAdaptive(exclude = null, model = null, advisorModel = null) {
+  /**
+   * @param {Set<number>|null} [exclude]
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
+   * @param {'placement'|'decision'} [purpose]
+   * @returns {Record<string, any>|null}
+   */
+  _pickAdaptive(exclude = null, model = null, advisorModel = null, purpose = 'placement') {
     const now = Date.now();
+    const byPressure = this.scoring === 'pressure' && purpose !== 'decision';
+    // Pressure only when this pick is a placement: the decision whether a pinned
+    // session moves is scored on burndown whatever the block says.
+    const scoring = { ...this.burnRateLearner.opts, scoring: byPressure ? 'pressure' : 'burndown' };
     const bucket = this._weeklyBucketFor(model);
 
     // The SAME candidate set the even walk uses, so adaptive cannot quietly
@@ -1861,6 +3350,8 @@ export class AccountManager {
       reserve: this.burnRateLearner.reserve(account.index, windows[i].bucket),
       load: this._adaptiveLoad(account, now),
       concCap: this.concurrencyLearner.cap(account.index),
+      ...(byPressure ? { pressure: this._placementPressure(account, model, now) } : {}),
+      ...(byPressure && this.pressureFiveHour ? { fiveHourFactor: this._fiveHourFactor(account, now) } : {}),
     }));
     const maxRemaining = Math.max(...candidates.map(c => {
       const u = Number.isFinite(c.utilization) ? c.utilization : 0;
@@ -1872,11 +3363,13 @@ export class AccountManager {
     let bestScore = -Infinity;
     let bestReset = Infinity;
     for (const c of candidates) {
-      const { score } = scoreCandidate({ ...c, maxRemaining });
+      // The operator's adaptive settings, maxBurnBoost among them; the learner
+      // holds them merged over the defaults.
+      const { score } = scoreCandidate({ ...c, maxRemaining }, scoring);
       // Soonest weekly reset breaks a tie, matching the rest of selection: on
       // an idle fleet every candidate scores identically, and without this the
       // winner would be array order.
-      const reset = this._governingWeeklyReset(c.account, model) || -Infinity;
+      const reset = this._deadline(c.account, this._governingWeeklyReset(c.account, model), now) || -Infinity;
       if (score > bestScore || (score === bestScore && reset < bestReset)) {
         best = c.account;
         bestScore = score;
@@ -1890,10 +3383,24 @@ export class AccountManager {
    * spread across equal-priority accounts instead of funnelling onto one. Order:
    * priority → [top pressure band, when expiry routing is on] → fewest active
    * sessions → fewest in-flight → highest expiry pressure (inert when expiry
-   * routing is off) → soonest weekly reset (the existing tiebreak). */
-  _pickLeastLoadedEven(exclude = null, model = null, advisorModel = null) {
+   * routing is off) → soonest weekly reset (the existing tiebreak).
+   *
+   * With `byRequests` (the load mode) one key goes ahead of the session count:
+   * fewest requests routed to the account in the last LOAD_WINDOW_MS. Sessions
+   * are not interchangeable — a fleet lane in a build loop sends a hundred
+   * requests in the time an interactive session sends five — so equal session
+   * counts left one account carrying a third of a 14-account pool's traffic.
+   * Counting what each account actually served places the next session where
+   * the least work is, and the session stays pinned there for cache reuse as
+   * in every other mode.
+   * @param {Set<number>|null} [exclude]
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
+   * @param {{ byRequests?: boolean, candidates?: Array<Record<string, any>>|null }} [options]
+   * @returns {Record<string, any>|null} */
+  _pickLeastLoadedEven(exclude = null, model = null, advisorModel = null, { byRequests = false, candidates: preferred = null } = {}) {
     const now = Date.now();
-    const candidates = this._bandedCandidates(exclude, model, advisorModel);
+    const candidates = preferred ?? this._bandedCandidates(exclude, model, advisorModel);
     // One clock for every candidate: pressure rises continuously as a window
     // nears its reset, so scoring two accounts at different instants decides an
     // exact tie on the microseconds between two Date.now() reads.
@@ -1904,6 +3411,7 @@ export class AccountManager {
     let best = null;
     let bestPriority = Infinity;
     let bestSpent = Infinity;
+    let bestRequests = Infinity;
     let bestSessions = Infinity;
     let bestInFlight = Infinity;
     let bestPressure = Infinity;
@@ -1911,21 +3419,25 @@ export class AccountManager {
     candidates.forEach((account, i) => {
       const priority = account.priority || 0;
       const heldOff = spent[i];
+      const requests = byRequests ? this.sessionTracker.recentRequestsFor(account.index, now) : 0;
       const sessions = this.sessionTracker.activeCountFor(account.index, now);
       const inFlight = account.inFlight || 0;
       const pressure = pressures[i];
-      const reset = this._rankedReset(account, model);
+      const reset = this._rankedReset(account, model, now);
       const samePriority = priority === bestPriority;
       const sameSpend = samePriority && heldOff === bestSpent;
+      const sameLoad = sameSpend && requests === bestRequests;
       if (priority < bestPriority
         || (samePriority && heldOff < bestSpent)
-        || (sameSpend && sessions < bestSessions)
-        || (sameSpend && sessions === bestSessions && inFlight < bestInFlight)
-        || (sameSpend && sessions === bestSessions && inFlight === bestInFlight && pressure < bestPressure)
-        || (sameSpend && sessions === bestSessions && inFlight === bestInFlight && pressure === bestPressure && reset < bestReset)) {
+        || (sameSpend && requests < bestRequests)
+        || (sameLoad && sessions < bestSessions)
+        || (sameLoad && sessions === bestSessions && inFlight < bestInFlight)
+        || (sameLoad && sessions === bestSessions && inFlight === bestInFlight && pressure < bestPressure)
+        || (sameLoad && sessions === bestSessions && inFlight === bestInFlight && pressure === bestPressure && reset < bestReset)) {
         best = account;
         bestPriority = priority;
         bestSpent = heldOff;
+        bestRequests = requests;
         bestSessions = sessions;
         bestInFlight = inFlight;
         bestPressure = pressure;
@@ -1955,12 +3467,199 @@ export class AccountManager {
     // SENT, and being sent somewhere is not arriving there. The observation is
     // taken where the evidence is, at the start of the NEXT request from
     // wherever this one left the pin (see _restOn).
-    this.sessionTracker.touch(sessionId, accountIndex, bucket);
+    const record = this.sessionTracker.touch(sessionId, accountIndex, bucket);
+    if (record && model) record.model = model;
+    // The load mode's input: one entry per routed request that carries a
+    // session id, in every mode, so switching to load starts from a warm picture.
+    this.sessionTracker.noteRouted(accountIndex);
     // Except the FIRST one, which discards nothing: otherwise a session's
     // opening window is first-sighted a request late (see _firstSightOn).
     if (!this.expiryRouting.enabled || !this.expiryRouting.preempt) return;
     this._firstSightOn(this.sessionTracker.refsFor(sessionId, bucket, true),
       this.accounts[accountIndex]);
+  }
+
+  /**
+   * Which account a client session is on, from its conversations seen within the
+   * active window of its LAST request. `cost`: the largest context among them,
+   * null for a conversation with no response on record (one restored across a
+   * restart, until its next response). `shown`: the manual pin, else the newest
+   * one's pin in `cost`'s bucket. A conversation with no model on record (a
+   * restored one) is in the bucket of its newest pin. `served`: that pin, under
+   * a manual pin too.
+   * @param {string|null} sessionId
+   * @param {number} [now]
+   * @returns {{ shown: { index: number|null, name: string|null, via: 'manual'|'affinity' }|null,
+   *   cost: { model: string|null, bucket: string, context: number|null }|null, served: number|null }|null}
+   */
+  sessionAccount(sessionId, now = Date.now()) {
+    const rows = this.sessionTracker.conversationsOf(sessionId, now);
+    let cost = null;
+    let display = null;
+    if (rows.length) {
+      const last = Math.max(...rows.map(r => r.lastSeen));
+      const recent = rows
+        .filter(r => last - r.lastSeen <= this.sessionTracker.activeTtlMs)
+        .map(r => {
+          const bucket = r.model != null ? this._weeklyBucketFor(r.model) : r.pinBucket ?? this._weeklyBucketFor(null);
+          return { row: r, bucket, context: r.tokens[bucket]?.context ?? null };
+        });
+      const size = (/** @type {{ context: number|null }} */ c) => c.context ?? -1;
+      const big = recent.reduce((a, b) => (size(b) > size(a) ? b : a));
+      cost = { model: big.row.model, bucket: big.bucket, context: big.context };
+      display = recent.filter(c => c.bucket === big.bucket).reduce((a, b) =>
+        (b.row.lastSeen > a.row.lastSeen || (b.row.lastSeen === a.row.lastSeen && size(b) > size(a)) ? b : a)).row;
+    }
+    const served = display && cost
+      ? display.pins[cost.bucket] ?? this.sessionTracker.pinnedAccounts(display.id, now)[0] ?? null
+      : null;
+    let shown = null;
+    const manual = this.sessionPins.peek(sessionId, now);
+    if (manual != null) {
+      const index = this.accounts.findIndex(a => a.name === manual);
+      shown = { index: index < 0 ? null : index, name: manual, via: /** @type {const} */ ('manual') };
+    } else if (served != null) {
+      shown = { index: served, name: this.accounts[served]?.name ?? null, via: /** @type {const} */ ('affinity') };
+    }
+    return shown || cost ? { shown, cost, served } : null;
+  }
+
+  /** @param {any} cfg  the `sessionAdvice` config block */
+  setSessionAdvice(cfg) {
+    this.sessionAdviceConfig = normalizeSessionAdvice(cfg);
+  }
+
+  /**
+   * Hold `sessionId`'s move advice for `cooldownMinutes`, after a move or a
+   * decline. Does nothing while the feature is off; returns whether it held.
+   * @param {string} sessionId
+   * @param {number} [now]
+   */
+  noteAdviceCooldown(sessionId, now = Date.now()) {
+    if (!this.sessionAdviceConfig.enabled) return false;
+    for (const [id, until] of this.adviceCooldowns) if (until <= now) this.adviceCooldowns.delete(id);
+    this.adviceCooldowns.delete(sessionId);
+    while (this.adviceCooldowns.size >= MAX_SESSION_PINS) {
+      this.adviceCooldowns.delete(/** @type {string} */ (this.adviceCooldowns.keys().next().value));
+    }
+    this.adviceCooldowns.set(sessionId, now + this.sessionAdviceConfig.cooldownMinutes * 60_000);
+    return true;
+  }
+
+  /**
+   * Whether `sessionId` should move, and where. Gathers the snapshot
+   * decideAdvice judges; it scans every conversation, so it is for the control
+   * plane, never the request path.
+   * @param {string} sessionId
+   * @param {number} [now]
+   */
+  sessionAdvice(sessionId, now = Date.now()) {
+    const cfg = this.sessionAdviceConfig;
+    const found = this.sessionAccount(sessionId, now);
+    const shown = found?.shown ?? null;
+    const account = shown?.name ?? null;
+    const via = shown?.via ?? null;
+    /** @type {any} */
+    const model = found?.cost?.model ?? null;
+    const context = found?.cost?.context ?? null;
+    const current = shown?.index != null ? this.accounts[shown.index] : null;
+    // Only read the fleet when the answer can depend on it: the reads clear
+    // expired windows and throttles, as a status read does.
+    const judged = cfg.enabled && shown != null;
+    let currentAvailable = false;
+    let routerMoves = false;
+    let inBand = false;
+    let destination = null;
+    // The provider of the session's traffic: that of the account its requests
+    // were routed to, which for a manual pin is the one before the pin. A
+    // subscription of another provider can neither set the band nor take the move.
+    const servedAccount = found?.served != null ? this.accounts[found.served] : null;
+    const provider = servedAccount || current ? providerOf(servedAccount ?? current) : DEFAULT_PROVIDER;
+    if (judged) {
+      if (shown.via === 'manual') {
+        // A manual pin is forwarded unless the pin gate bars it, and never fails
+        // over: on an account upstream has stopped serving (its limit reached,
+        // or in error) every request fails until the pin is moved or dropped,
+        // and the cooldown the move itself started must not hide that. Any
+        // other reason (disabled, its own switch threshold, a cordon, a route)
+        // does not stop a pin, and is judged by the band like a serving account.
+        const reason = current ? this.unavailableReason(current, model) : 'error';
+        currentAvailable = !!current && !this.pinBars(current, model, null, provider)
+          && !PIN_NOT_SERVED.has(/** @type {string} */ (reason));
+      } else {
+        // A cordoned account takes no new work but keeps the conversations on it
+        // (_keepOnCordoned, which returns ahead of the reclaim window), so it serves them.
+        const unavailable = current ? this.unavailableReason(current, model) : 'error';
+        const cordoned = unavailable === 'cordoned';
+        currentAvailable = unavailable === null || cordoned;
+        if (currentAvailable) {
+          const acct = /** @type {Record<string, any>} */ (current);
+          // In _pickActiveAccount's order: an available route pin wins outright;
+          // the cordon keep runs unless a route pin to a healthy account exists;
+          // session affinity (priority, then reclaim) only with no route pin at all.
+          const routePin = this._pinnedAccountForModel(model);
+          const keepsCordon = !routePin || routePin.cordoned;
+          const affinity = this.distributeSessions && !routePin;
+          const others = this._excludeOtherProviders(null, providerOf(acct));
+          if (routePin && this._isAvailable(routePin, model)) {
+            routerMoves = routePin.index !== acct.index;
+          } else if (cordoned && !keepsCordon) {
+            routerMoves = true; // the fleet walk never picks a cordoned account
+          } else {
+            // _keepOnCordoned and _selectForSession compare inline as
+            // _outrankedByPriority does; the fleet walk (_select) uses _preemptedBy.
+            const outranked = cordoned || affinity
+              ? this._outrankedByPriority(acct, model, null, others)
+              : this._preemptedBy(acct, model, null, others, providerOf(acct));
+            routerMoves = outranked != null
+              || (!cordoned && affinity && this._reclaimDestination(acct, null, model, null) != null);
+            // Without session affinity nothing ties the session to the account
+            // that served it last: its next request goes where the fleet walk
+            // rests (a manual switch, or rotation since). When that is another
+            // account the router has already moved it, and a recommendation
+            // would pin it somewhere the walk was not going.
+            if (!routerMoves && !cordoned && !affinity) {
+              const next = this.previewRouteIndex(model, provider);
+              routerMoves = next != null && next !== acct.index;
+            }
+          }
+        }
+      }
+      const foreign = this._excludeOtherProviders(null, provider);
+      const banded = this._bandedCandidates(foreign, model);
+      const top = Math.min(...banded.map(a => a.priority || 0));
+      inBand = !!current && banded.some(a => a.index === current.index && (a.priority || 0) === top);
+      // With no model on record (a restored conversation) a destination is named
+      // only where the model could not change it: the shared bucket and no routes.
+      const modelFree = (found?.cost?.bucket ?? this._weeklyBucketFor(null)) === this._weeklyBucketFor(null)
+        && !this.routes?.length && !this.accounts.some(a => a.models?.length);
+      if (model != null || modelFree) {
+        const exclude = new Set(foreign || []);
+        if (current) exclude.add(current.index);
+        destination = this._pickLeastLoaded(exclude, model)?.name ?? null;
+      }
+    }
+    const decision = decideAdvice({
+      now,
+      enabled: cfg.enabled,
+      maxContextTokens: cfg.maxContextTokens,
+      expiryOn: !!this.expiryRouting?.enabled,
+      account,
+      via,
+      context,
+      currentAvailable,
+      routerMoves,
+      inBand,
+      destination,
+      cooldownUntil: this.adviceCooldowns.get(sessionId) ?? null,
+    });
+    return {
+      account,
+      via,
+      context,
+      advice: { enabled: cfg.enabled, ask: cfg.ask },
+      ...decision,
+    };
   }
 
   /** Mark a session request as in flight / finished. Paired around the whole
@@ -2085,7 +3784,7 @@ export class AccountManager {
     const bucket = this._weeklyBucketFor(model);
 
     const excluded = this._excludeOtherProviders(null, provider);
-    const eligible = this._bandedCandidates(excluded, model);
+    const eligible = this._bandedCandidates(this._withoutFiveHourSoft(excluded, model), model);
     const topPriority = eligible.length ? Math.min(...eligible.map(a => a.priority || 0)) : 0;
     // Only the accounts actually competing get a weight: an ineligible or
     // outranked account's weight is not "small", it is not in the draw at all.
@@ -2110,11 +3809,18 @@ export class AccountManager {
       return {
         index: a.index,
         name: a.name,
+        // The account's own provider, which decides how its row is labelled:
+        // `bucket` below is a Claude family name, and means nothing for a Codex
+        // account, whose score comes from its own quota windows.
+        provider: providerOf(a),
         // Requested family and the actual quota window supplying the adaptive
         // score. They differ when a family request is constrained by shared
         // weekly quota.
         bucket,
         window: window.bucket,
+        // The ChatGPT plan name a Codex account reported (display only; the
+        // weight above comes from quotaTier, which knows only Claude tiers).
+        planType: a.quota?.planType ?? null,
         competing: inTier.has(a.index),
         sessions: this.sessionTracker.activeCountFor(a.index, now),
         inFlight: a.inFlight || 0,
@@ -2130,6 +3836,9 @@ export class AccountManager {
         planWeight: planWeight ?? null,
         reserve: this.burnRateLearner.reserve(a.index, window.bucket),
         concCap: this.concurrencyLearner.cap(a.index),
+        // What a "pressure" score is taken from. A burndown row grows nothing.
+        ...(this.scoring === 'pressure' ? { scoring: 'pressure', placementPressure: this._placementPressure(a, model, now) } : {}),
+        ...(this.scoring === 'pressure' && this.pressureFiveHour ? { fiveHourFactor: this._fiveHourFactor(a, now) } : {}),
         _remaining: (usePlanWeights && planWeight != null ? planWeight : 1) * head,
       };
     });
@@ -2146,7 +3855,9 @@ export class AccountManager {
         load: r.sessions + r.inFlight,
         concCap: r.concCap,
         maxRemaining,
-      });
+        pressure: r.placementPressure,
+        fiveHourFactor: r.fiveHourFactor,
+      }, { ...this.burnRateLearner.opts, scoring: this.scoring });
       r.score = score;
       total += score;
     }
@@ -2198,14 +3909,18 @@ export class AccountManager {
     const excluded = this._excludeOtherProviders(null, provider);
     const allowed = account => account && !excluded?.has(account.index);
     const pinned = this._pinnedAccountForModel(model);
-    if (allowed(pinned) && this._isAvailable(pinned, model)) return pinned.index;
+    const eligiblePin = allowed(pinned) && this._isAvailable(pinned, model);
+    if (eligiblePin) return pinned.index;
+    const manual = this._manualSelection(excluded, model, null, provider);
+    if (manual?.fallback) return manual.account.index;
+    const extra = this._preferredExtraUsage(excluded, model, null, provider);
+    if (extra) return this._pickFallback(extra, model, provider, null, true)?.account.index ?? null;
     const currentIndex = this._currentIndexForProvider(provider);
     const current = this.accounts[currentIndex];
     if (current && this._isAvailable(current, model)) {
       // Mirror getActiveAccount's priority preemption: a strictly higher-priority
       // available account wins over a healthy current one; same tier stays put.
-      const better = this.accounts.some(a =>
-        allowed(a) && this._isAvailable(a, model) && (a.priority || 0) < (current.priority || 0));
+      const better = this._preemptedBy(current, model, null, excluded, provider);
       const rolled = this.expiryRouting.enabled && this.expiryRouting.preempt
         && this._currentRolledOver(current, model);
       if (!better && !rolled) return current.index;
@@ -2221,17 +3936,102 @@ export class AccountManager {
     return best ? best.index : null;
   }
 
+  /**
+   * Read-only, for `compactBeforeSwitch` (issue #709): the account that holds
+   * this conversation and that a request for `model` would be served by right
+   * now, or null when there is no such account.
+   *
+   * "Holds" is the tracker's pin for the request's weekly bucket, which
+   * recordSession writes in every distribution mode: the account this
+   * conversation's last request for that bucket was sent to. A conversation
+   * with no pin has no request on record, so nothing says which account has
+   * its cache, and the answer is null.
+   *
+   * "Would be served by" is asked without running selection, because selection
+   * moves cursors, takes rollover readings and paces ramps:
+   *   - where the session walk decides (distribution on, or this conversation
+   *     still draining after it was turned off, and no route pin), the pin
+   *     serves while it is available and no available account outranks it by
+   *     priority, as in _selectForSession;
+   *   - otherwise the quota-driven walk decides, and previewRouteIndex says
+   *     where that lands. With distribution off this is the provider's current
+   *     account, so a conversation whose pin names an account the fleet has
+   *     already left gets null: its cache is behind it already.
+   * A pin whose governing window rolled over (expiry routing) may be moved by
+   * selection where this says it stays. Such an account has just reset, so it
+   * is nowhere near a threshold and the caller's margin test fails anyway.
+   *
+   * A cordoned account reads as unavailable here, so a conversation kept on
+   * one (_keepOnCordoned) gets null. That errs toward forwarding.
+   *
+   * Nothing is written: no pin, no cursor, no reading, no load count. Expired
+   * quota readings are cleared on the way, as any poll does.
+   *
+   * @param {string|null} sessionId  a pin key, as throughout this class
+   * @param {*} [model]  loosely typed, like the availability checks it feeds
+   * @param {*} [advisorModel]
+   * @param {string} [provider]
+   * @returns {Record<string, any>|null}
+   */
+  conversationHost(sessionId, model = null, advisorModel = null, provider = DEFAULT_PROVIDER) {
+    if (!sessionId) return null;
+    const idx = this.sessionTracker.pinnedAccount(sessionId, this._weeklyBucketFor(model));
+    const account = idx == null ? null : this.accounts[idx];
+    if (!account || !canServeProvider(account, provider)) return null;
+    if (!this._isAvailable(account, model, advisorModel)) return null;
+    // Read off the set rather than through _isDrainingSession, which prunes it.
+    const sessionWalk = (this.distributeSessions || !!this._drainingSessions?.has(sessionId))
+      && !this._pinnedAccountForModel(model, advisorModel);
+    if (sessionWalk) {
+      const outranked = this.accounts.some(a =>
+        this._isAvailable(a, model, advisorModel) && (a.priority || 0) < (account.priority || 0));
+      return outranked ? null : account;
+    }
+    return this.previewRouteIndex(model, provider) === idx ? account : null;
+  }
+
+  /**
+   * The two switch decisions that gate a subscription request for `model` on
+   * `account`, each as its reading and the threshold it is held to: the shared
+   * 5-hour window, and the weekly window that governs the model. These are the
+   * comparisons _nearQuotaBucket makes for those two buckets (per-account
+   * `switchThreshold` overrides and per-model weekly buckets included), handed
+   * out as numbers so a caller can ask how close the account is rather than
+   * only whether it is over. A reading upstream has not reported is null.
+   *
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
+   * @returns {import('./compact-before-switch.js').SwitchWindow[]}
+   */
+  switchWindows(account, model = null) {
+    const weekly = this._weeklyBucketFor(model);
+    return [
+      { bucket: 'unified5h', utilization: account.quota.unified5h ?? null, threshold: this.thresholdFor('unified5h', account) },
+      { bucket: weekly, utilization: this._governingWeekly(account, model), threshold: this.thresholdFor(weekly, account) },
+    ];
+  }
+
   /** One provider's current account index, as `currentAccounts` names it in
    * status; null when nothing can serve that provider. Moves nothing. */
   currentIndexFor(/** @type {string} */ provider) {
     return this._currentIndexForProvider(provider);
   }
 
-  /** The cursor owned by one provider, falling back to the account that its
-   * next request would start from before that provider has seen traffic. */
+  /** The shared slot for the provider that owns it, else the cursor owned by
+   * one provider, falling back to the account that its next request would
+   * start from before that provider has seen traffic. */
   _currentIndexForProvider(provider) {
     const excluded = this._excludeOtherProviders(null, provider);
     const allowed = index => index != null && this.accounts[index] && !excluded?.has(index);
+    // The provider that owns the shared slot walks from the slot, not from its
+    // cursor: getActiveAccount borrows the slot only for the others. So the
+    // slot is its answer, as it is currentAccount's; where preemption then
+    // lands that walk is defaultTargets' to say. Asked of the cursor first,
+    // status named an account the provider's walk no longer starts from: one it
+    // had rested on before a removal handed it the slot, or before another
+    // provider's walk parked the slot on a shared API key, which reads as this
+    // provider's.
+    if (allowed(this.currentIndex) && providerOf(this.accounts[this.currentIndex]) === provider) return this.currentIndex;
     const own = this.providerCursors.get(provider);
     if (allowed(own)) return own;
     if (allowed(this.currentIndex)) return this.currentIndex;
@@ -2241,8 +4041,9 @@ export class AccountManager {
   _isProbeable(account) {
     if (!account) return false;
     // Never probe an account the operator has taken out of rotation or one
-    // whose token is broken — those are hard states, not stale guesses.
-    if (account.disabled) return false;
+    // whose token is broken — those are hard states, not stale guesses. Nor
+    // one that is cordoned: a probe is a new request placed on it.
+    if (account.disabled || account.cordoned) return false;
     if (account.status === 'error' || account.status === 'exhausted') return false;
     // A live entitlement cooldown is evidence, not a stale quota estimate. Do
     // not let the all-unavailable probe path defeat it immediately.
@@ -2254,6 +4055,7 @@ export class AccountManager {
     // unavailable, which is exactly when a held API key would otherwise be
     // asked again on every request — the loop the hold exists to prevent.
     if (this._credentialHeld(account)) return false;
+    if (this.isBillingRejected(account.index)) return false;
     // A 429 hold is respected verbatim at first, but a hold is a snapshot: the
     // 429 that armed it may itself have been transient (e.g. the retry burst
     // after a network flap), and while it lasts NOTHING revalidates it — so a
@@ -2272,7 +4074,9 @@ export class AccountManager {
    * used to pick the least-exhausted probe target. Mirrors _isNearQuota: the
    * shared 5-hour bucket plus the weekly value that gates the model, which is
    * the higher of its family bucket and the shared weekly one. With no model it
-   * falls back to the shared weekly. */
+   * falls back to the shared weekly.
+   * @param {Record<string, any>} account
+   * @param {string|null} [model] */
   _maxUtilization(account, model = null) {
     const q = account.quota;
     let max = 0;
@@ -2389,7 +4193,7 @@ export class AccountManager {
    * The chosen account is the least-utilized probeable one (most likely to have
    * stale headroom), so the refreshed quota corrects the cache fastest.
    */
-  _selectProbe(exclude = null, model = null) {
+  _selectProbe(exclude = null, model = null, advisorModel = null) {
     const now = Date.now();
     if (now < this._nextProbeAt) return null;
 
@@ -2406,10 +4210,11 @@ export class AccountManager {
       // A cap is the operator's own decision, not a reading that a live request
       // might refresh, so the exhausted-fleet probe does not get to override it.
       // Checked here rather than in _isProbeable because a cap is model-scoped.
-      if (this.capExceeded(account, model)) continue;
+      if (this.capBars(account, model, advisorModel)) continue;
       // Same for routing/ownership: a probe for a routed or owned model must not
       // land on an ineligible account (it would just reject the unknown model id).
       if (model && !this._routeAllows(account, model)) continue;
+      if (account.localAI && !this._localAIClaims(account, model)) continue;
       const priority = account.priority || 0;
       const usage = this._maxUtilization(account, model);
       if (priority < bestPriority ||
@@ -2422,7 +4227,9 @@ export class AccountManager {
     if (!best) return null;
 
     this._nextProbeAt = now + this.probeIntervalMs;
-    this._setCurrent(best);
+    // Not when the current account is barred for this model only: a Fable
+    // probe must not carry the Opus/Sonnet traffic with it (#276).
+    if (!this._currentBarredOnlyFor(model, advisorModel, exclude)) this._setCurrent(best);
     this._beginRamp(best);
     if (best.status === 'throttled') {
       console.log(`[TeamClaude] All accounts unavailable — revalidating throttled "${best.name}" with a live request`);
@@ -2447,13 +4254,50 @@ export class AccountManager {
    * nor restarts this one. A switch within the scope — another account, or the
    * same one stepping from free quota onto paid — is announced and ramped like
    * any switch (see _noteFallback).
+   * An explicitly preferred pool can be used while API capacity remains. It
+   * arrives as an `exclude` naming every account outside the pool, so the
+   * request's own exclusions come separately as `requestExclude`.
+   * @param {Set<number>|null} [exclude]
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
+   * @param {boolean} [preferExtraUsage]
+   * @param {Set<number>|null} [requestExclude]
    */
-  _selectFallback(exclude = null, model = null) {
+  _selectFallback(exclude = null, model = null, advisorModel = null, preferExtraUsage = false, requestExclude = exclude) {
     const provider = this._selectingProvider ?? DEFAULT_PROVIDER;
-    const pick = this._pickFallback(exclude, model, provider);
+    const pick = this._pickFallback(exclude, model, provider, advisorModel, preferExtraUsage);
     if (!pick) return null;
-    if (!this._currentBarredOnlyFor(model, null, exclude)) this._setCurrent(pick.account);
-    if (this._noteFallback(this._cursorKey(model, null, provider), pick, model, false)) this._beginRamp(pick.account);
+    return this._activateFallback(pick, exclude, model, provider, advisorModel, preferExtraUsage, requestExclude);
+  }
+
+  /**
+   * Make a fallback pick where the fleet rests: the second half of
+   * _selectFallback, shared with the manual switch onto a preferred
+   * subscription (_pickActiveAccount), which arrives with its pick already
+   * made. Moves the cursor unless the current account is barred for this model
+   * only, records the episode and starts the ramp when the episode is new.
+   * `preferExtraUsage` says the pick came from the preferred pool; otherwise
+   * the episode is marked preferred when the account is one the preference
+   * would have chosen anyway, which is what lets the sweep keep it.
+   *
+   * "Barred for this model only" is judged on the request's own exclusions
+   * (`requestExclude`). The preferred pool's `exclude` names every account
+   * outside the pool, the current one included, so judged on it a Fable-only
+   * diversion onto a preferred subscription moved the cursor and the Opus
+   * traffic followed it there (#276). Nor does the cursor move off a manual
+   * choice new conversations do not read (_manualChoiceUnread).
+   * @param {{ account: Record<string, any>, paid: boolean }} pick
+   * @param {Set<number>|null} exclude
+   * @param {string|null} model
+   * @param {string} provider
+   * @param {string|null} [advisorModel]
+   * @param {boolean} [preferExtraUsage]
+   * @param {Set<number>|null} [requestExclude] */
+  _activateFallback(pick, exclude, model, provider, advisorModel = null, preferExtraUsage = false, requestExclude = exclude) {
+    if (!this._currentBarredOnlyFor(model, null, requestExclude)
+        && !this._manualChoiceUnread(requestExclude, model, advisorModel, provider)) this._setCurrent(pick.account);
+    const preferred = preferExtraUsage || this._preferredFallbackCandidates(exclude, model, advisorModel, provider).includes(pick.account);
+    if (this._noteFallback(this._cursorKey(model, null, provider), pick, model, false, advisorModel, preferred)) this._beginRamp(pick.account);
     return pick.account;
   }
 
@@ -2492,8 +4336,11 @@ export class AccountManager {
    * (a remembered verdict) — because those are exactly what free headroom or
    * overage lets an account serve past. Every hard gate still binds, and
    * unavailableReason reports those first: disabled, the operator's `maxUsage`
-   * cap, an entitlement cooldown, a live 429 hold (upstream actually refusing,
-   * overage or not), error. Such an account is neither used nor waited for: it
+   * cap, the `maxSpend` cap (past it an account may still be the FREE pick,
+   * while every bucket it meters is known and under 1.0, but never the paid
+   * one: a paid pick is at 1.0 or `rejected`, which is exactly what binds the
+   * cap — see _spendCapBinds), an entitlement cooldown, a live 429 hold
+   * (upstream actually refusing, overage or not), error. Such an account is neither used nor waited for: it
    * counts as unable to serve, so the tiers are chosen among the rest. Route
    * ownership is checked separately because unavailableReason reaches it only
    * after `quota`. A paid candidate whose usage probe has positively said
@@ -2504,44 +4351,133 @@ export class AccountManager {
    * utilized — the most free quota left, or the least deep into overage and
    * the likeliest to be the first back under its limit.
    *
+   * An explicit preference restricts the candidate pool after normal session
+   * affinity and manual choices have been checked. Normal capacity outside
+   * that pool does not prevent its selection. Distribution applies within
+   * the preferred tier; adaptive scoring falls back to even placement because
+   * these accounts are already past their normal switch thresholds.
+   *
    * @param {Set<number>|null} [exclude]
+   * @param {string|null} [model]
+   * @param {string} [provider]
+   * @param {string|null} [advisorModel]
+   * @param {boolean} [preferExtraUsage]
    * @returns {{ account: Record<string, any>, paid: boolean } | null}
    */
-  _pickFallback(exclude = null, model = null, provider = DEFAULT_PROVIDER) {
+  _pickFallback(exclude = null, model = null, provider = DEFAULT_PROVIDER, advisorModel = null, preferExtraUsage = false) {
     if (!this.accounts.some(a => a.allowExtraUsage)) return null;
     const partition = this._excludeOtherProviders(null, provider);
-    if (this.accounts.some(a => !partition?.has(a.index) && this._isAvailable(a, model))) return null;
+    if (this.accounts.some(a => !partition?.has(a.index) && (!preferExtraUsage || !exclude?.has(a.index)) && this._isAvailable(a, model))) return null;
 
     /** @type {Record<string, any>|null} */ let free = null;
     /** @type {Record<string, any>|null} */ let paid = null;
     /** @type {[number, number]|null} */ let freeRank = null;
     /** @type {[number, number]|null} */ let paidRank = null;
+    /** @type {Array<Record<string, any>>} */ const freePool = [];
+    /** @type {Array<Record<string, any>>} */ const paidPool = [];
     const better = (/** @type {number} */ p, /** @type {number} */ u, /** @type {[number, number]|null} */ rank) =>
       !rank || p < rank[0] || (p === rank[0] && u < rank[1]);
     for (const account of this.accounts) {
       if (exclude?.has(account.index) || partition?.has(account.index)) continue;
-      const reason = this.unavailableReason(account, model);
-      if (reason !== 'quota' && reason !== 'upstream-rejected') continue;
-      if (model && !this._routeAllows(account, model)) continue;
+      const tier = this.fallbackTier(account, model, advisorModel);
+      if (!tier) continue;
       const priority = account.priority || 0;
       const usage = this._maxUtilization(account, model);
-      // `quota` is reported ahead of `upstream-rejected`, so a rejected account
-      // can read as `quota` here; the verdict itself decides the tier, because
-      // upstream has said the next request 429s whatever the counters say.
-      const rejected = account.quota.unifiedStatus === 'rejected';
-      if (usage < 1 && !rejected) {
+      if (tier === 'free') {
+        freePool.push(account);
         if (better(priority, usage, freeRank)) { free = account; freeRank = [priority, usage]; }
         continue;
       }
-      if (!account.allowExtraUsage) continue;
-      const spend = /** @type {{ enabled?: boolean } | null} */ (account.quota.spend);
-      if (spend?.enabled === false) continue;
+      paidPool.push(account);
       if (better(priority, usage, paidRank)) { paid = account; paidRank = [priority, usage]; }
+    }
+    if (preferExtraUsage && this.distributeSessions) {
+      const account = this._pickLeastLoadedEven(exclude, model, advisorModel,
+        { byRequests: this.distributionMode === 'load', candidates: freePool.length ? freePool : paidPool });
+      return account ? { account, paid: !freePool.length } : null;
+    }
+    if (preferExtraUsage) {
+      // Sticky within the tier. The preferred pool serves for as long as API
+      // capacity stays up, which is from the switch threshold to 100% and
+      // beyond, and "least utilized" changes hands every time the serving
+      // account's usage passes its sibling's: the fleet then alternated
+      // between two subscriptions request by request, a prompt-cache miss on
+      // each. So the account this scope is already served by keeps it while
+      // it is still in the chosen tier and no candidate outranks it on
+      // priority. The exhausted-fleet fallback below is not preferred and
+      // ranks as it always did.
+      const best = free ?? paid;
+      const serving = this._servingFallback(freePool.length ? freePool : paidPool, model, advisorModel, provider);
+      if (best && serving && (serving.priority || 0) === (best.priority || 0)) return { account: serving, paid: !freePool.length };
     }
     if (free) return { account: free, paid: false };
     return paid ? { account: paid, paid: true } : null;
   }
 
+  /**
+   * The account in `pool` that requests of this scope are already served by,
+   * or null: the one the scope's route cursor names (every selection records
+   * it, a model-scoped diversion included), else the one the provider's
+   * cursor rests on. Reads only; see the sticky pick in _pickFallback.
+   * @param {Array<Record<string, any>>} pool
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   * @param {string} provider
+   * @returns {Record<string, any>|null} */
+  _servingFallback(pool, model, advisorModel, provider) {
+    for (const index of [this.routeCursors.get(this._cursorKey(model, advisorModel, provider)), this._currentIndexForProvider(provider)]) {
+      const account = index != null ? this.accounts[index] : null;
+      if (account && pool.includes(account)) return account;
+    }
+    return null;
+  }
+
+  /** Capacity available past the account's normal switch threshold.
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
+   * @returns {'free'|'paid'|null} */
+  fallbackTier(account, model = null, advisorModel = null) {
+    // `quota` outranks `cordoned`, so a cordoned account can read as one
+    // below; the fallback places new work, which it takes none of.
+    if (account.cordoned) return null;
+    if (!this.accounts.some(a => a.allowExtraUsage)) return null;
+    const reason = this.unavailableReason(account, model);
+    if (reason !== 'quota' && reason !== 'upstream-rejected') return null;
+    if (model && !this._routeAllows(account, model)) return null;
+    // The advisor model's route binds as its family cap does in capBars: a
+    // requirement under 'strict', and set aside under `advisorEligibility:
+    // "prefer"`, where the advisor describes the request and does not filter
+    // the fleet. A 429 hop keeps the advisor when no account can serve the
+    // request at all (_advisorReach answers 0 of 0), so without this a spent
+    // fleet under 'prefer' refused the hop its fallback account could serve.
+    if (advisorModel && this.advisorEligibility !== 'prefer' && !stripsAdvisorTool(account) && !this._routeAllows(account, advisorModel)) return null;
+    // The executor's caps were read above; the advisor's family is its own.
+    if (this.capBars(account, model, advisorModel)) return null;
+    // `quota` is reported ahead of `upstream-rejected`, so a rejected account
+    // can read as `quota` here; the verdict itself decides the tier, because
+    // upstream has said the next request 429s whatever the counters say.
+    if (this._maxUtilization(account, model) < 1 && account.quota.unifiedStatus !== 'rejected') return 'free';
+    if (!account.allowExtraUsage || account.quota.spend?.enabled === false) return null;
+    return 'paid';
+  }
+
+  /**
+   * The advisor model as it bears on `account`: null when the account drops
+   * the advisor tool (`stripRequestFields: ["tools.advisor"]`), since the
+   * advisor call never runs there and its caps, refusals and routes are not
+   * that account's business.
+   * @param {Record<string, any>|undefined} account
+   * @param {string|null|undefined} advisorModel
+   * @returns {string|null}
+   */
+  _advisorOn(account, advisorModel) {
+    return advisorModel && !stripsAdvisorTool(account) ? advisorModel : null;
+  }
+
+  /** @param {Record<string, any>|undefined} account
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel] */
   _isAvailable(account, model = null, advisorModel = null) {
     return this.unavailableReason(account, model, advisorModel) === null;
   }
@@ -2554,19 +4490,29 @@ export class AccountManager {
    * the refusal was the proxy's own doing (issue #166).
    *
    * Returns one of: 'disabled', 'spend-capped', 'capped', 'throttled', 'error',
-   * 'entitlement', 'exhausted', 'upstream-rejected', 'quota', 'route', 'routing',
-   * 'credential', 'advisor-capped', 'advisor-quota', 'advisor-route'.
+   * 'entitlement', 'model-unsupported', 'credits-required', 'exhausted', 'upstream-rejected', 'quota',
+   * 'route', 'local-only', 'routing', 'credential', 'billing', 'advisor-capped', 'advisor-quota',
+   * 'advisor-route', 'advisor-stripped', 'cordoned'.
+   * @param {Record<string, any>|undefined} account
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
    */
-  unavailableReason(account, model = null, advisorModel = null) {
+  unavailableReason(account, model = null, advisorModel = null, { recheckFamily = false, named = false } = {}) {
     if (!account) return 'error';
 
-    // Manually disabled accounts are skipped entirely until re-enabled.
-    if (account.disabled) return 'disabled';
+    // Manually disabled accounts are skipped entirely until re-enabled. With
+    // `named` (a pin names the account), this and the other placement rules an
+    // operator sets for rotation (routes, the cordon) are not asked, as a pin
+    // to one account does not ask them.
+    if (account.disabled && !named) return 'disabled';
 
     // An operator budget cap. Checked here, above every transient state, because
     // it is a decision rather than an estimate — and unlike the switch threshold
-    // nothing overrides it: _selectProbe skips a capped account too, so an
-    // account at its cap receives no requests at all.
+    // nothing overrides it: _selectProbe and the fallback skip a capped account
+    // too. A usage cap bars every request it covers; the money cap bars only a
+    // request that is not provably on included quota (see _spendCapBinds), so a
+    // spend-capped account still serves while its buckets are under 1.0, and
+    // reads `spend-capped` once they are not or are unknown.
     const cap = this.capExceeded(account, model);
     if (cap === 'spend') return 'spend-capped';
     if (cap) return 'capped';
@@ -2581,11 +4527,20 @@ export class AccountManager {
     // explainable was the only one that printed no explanation (#258).
     if (this._entitlementDenied(account)) return 'entitlement';
 
+    // This account's ChatGPT plan refused this model a moment ago. Only this
+    // model: the plan still serves the others.
+    if (this._modelDenied(account, model)) return 'model-unsupported';
+
+    // This account's plan wants usage credits for this model's family. Only
+    // that family: the plan still serves the others.
+    if (!recheckFamily && (this._familyRefused(account, model) || this._familyRefused(account, advisorModel))) return 'credits-required';
+
     // The account's own routing proxy could not be reached a moment ago.
     if (this._routingDown(account)) return 'routing';
 
     // Upstream answered 401 to this account's API key a moment ago.
     if (this._credentialHeld(account)) return 'credential';
+    if (this.isBillingRejected(account.index)) return 'billing';
 
     // Check rate limit expiry
     if (account.status === 'throttled' && account.rateLimitedUntil) {
@@ -2593,7 +4548,13 @@ export class AccountManager {
       account.status = 'active';
       account.rateLimitedUntil = null;
       account.throttledAt = null;
-      console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" rate limit expired, marking active`);
+      // A hold is capped at an hour, so it can end while the window that was
+      // spent still bars the account. Say so: "marking active" alone read as an
+      // account back in rotation that the quota gate kept out for hours (#641).
+      const still = this._nearQuotaBucket(account, model);
+      const resetAt = still ? account.quota[`${still}Reset`] : null;
+      const until = Number.isFinite(resetAt) && resetAt > Date.now() ? ` until ${new Date(resetAt).toISOString()}` : '';
+      console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" rate limit expired, marking active${still ? ` (still barred by its ${still} quota${until})` : ''}`);
     }
 
     if (account.status === 'exhausted') return 'exhausted';
@@ -2615,19 +4576,106 @@ export class AccountManager {
     // an exclusive set of accounts; failing that, a per-account `models` claim
     // restricts an owned model to its owners. Either way an account not eligible
     // for this model is skipped so the request never lands somewhere it can't run.
-    if (model && !this._routeAllows(account, model)) return 'route';
+    // A local-AI account serves only what its modelMap or a route sends it,
+    // and a request with no model is never that; a pin still reaches it.
+    if (account.localAI && !named && !this._localAIClaims(account, model)) return 'local-only';
+    if (model && !named && !this._routeAllows(account, model)) return 'route';
 
     // An advisor request additionally needs the account to serve the ADVISOR's
     // model: its family bucket must have headroom (the shared buckets were
     // already checked above for the executor) and any route/ownership rule for
     // it must allow this account.
-    if (advisorModel) {
-      if (this._familyCapExceeded(account, advisorModel)) return 'advisor-capped';
+    // The money cap on the advisor's family reads as `spend-capped`, not
+    // `advisor-capped`: the reason is the account's bill, whichever model's
+    // bucket showed it, and `advisor-capped` names a maxUsage cap.
+    // An account that drops the advisor tool cannot serve the advisor at all,
+    // so it reads like one no route allows it on: off the fleet under
+    // 'strict' while another account can serve both models, and the
+    // main-model-only walk (or 'prefer') still reaches it. A pin is served
+    // without the advisor.
+    if (advisorModel && stripsAdvisorTool(account)) {
+      if (!named) return 'advisor-stripped';
+    } else if (advisorModel) {
+      const advisorCap = this._familyCapExceeded(account, advisorModel);
+      if (advisorCap === 'spend') return 'spend-capped';
+      if (advisorCap) return 'advisor-capped';
       if (this._modelWeeklyExhausted(account, advisorModel)) return 'advisor-quota';
-      if (!this._routeAllows(account, advisorModel)) return 'advisor-route';
+      if (!named && !this._routeAllows(account, advisorModel)) return 'advisor-route';
     }
 
+    // The operator has cordoned it (accounts[].cordoned): no new conversation
+    // goes here. Last, so every other reason outranks it, and `cordoned` alone
+    // means the account could serve but for the cordon: a conversation already
+    // on it is kept there on exactly that answer (_keepOnCordoned), while
+    // every placement path reads it as unavailable, as it reads `disabled`.
+    if (account.cordoned && !named) return 'cordoned';
+
     return null;
+  }
+
+  /**
+   * Which of `accounts`, a pin's list of subscriptions in its order, a request
+   * goes to: the first that can serve it under its switch threshold, else the
+   * first held back by that threshold alone, which a pin may spend past up to
+   * its cap. Null when every one is barred by something harder (a cap, a
+   * rate-limit hold, a spent window, upstream's rejection, an error). The placement rules that
+   * a pin does not ask (disabled, cordoned, routes) are not asked here either.
+   * Under `advisorEligibility: "prefer"` the advisor is a preference: when it
+   * bars every listed account, the list is read again by the main model alone.
+   * @param {Record<string, any>[]} accounts
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
+   */
+  pinListChoice(accounts, model = null, advisorModel = null) {
+    const choice = this._pinListPass(accounts, model, advisorModel);
+    if (choice || !advisorModel || this.advisorEligibility !== 'prefer') return choice;
+    return this._pinListPass(accounts, model, null);
+  }
+
+  /**
+   * One reading of a pin's list for pinListChoice.
+   * @param {Record<string, any>[]} accounts
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   */
+  _pinListPass(accounts, model, advisorModel) {
+    let past = null;
+    for (const account of accounts) {
+      const reason = this.unavailableReason(account, model, advisorModel, { named: true });
+      if (reason === null) return account;
+      // Past the threshold only: not a window that reads spent, and not one
+      // upstream has already rejected (`quota` is reported ahead of that).
+      if (reason === 'quota' && !past && !this._spentForPin(account, model)) past = account;
+    }
+    return past;
+  }
+
+  /**
+   * Whether a reading says `account` cannot serve `model` at all: its 5-hour
+   * window or the weekly that governs the model at 100%, or upstream's fresh
+   * `rejected` verdict.
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
+   */
+  _spentForPin(account, model = null) {
+    const q = account.quota;
+    return (q.unified5h != null && q.unified5h >= 1)
+      || (this._governingWeekly(account, model) ?? 0) >= 1
+      || q.unifiedStatus === 'rejected';
+  }
+
+  /**
+   * Whether `account` is the one the operator switched to (setCurrentAccount)
+   * and rotation has not left since, for traffic of `provider`. Such an account
+   * is not outranked by the automatic rankings (priority, soonest weekly
+   * reset); what makes an account unable to serve still applies to it. The
+   * choice counts only for the provider the account belongs to: a shared API
+   * key picked for Claude traffic says nothing about where Codex traffic goes.
+   * @param {Record<string, any>|null|undefined} account
+   * @param {string} [provider]
+   */
+  _isManualChoice(account, provider = this._selectingProvider ?? providerOf(account)) {
+    return !!account && account === this._manualAccount && provider === providerOf(account);
   }
 
   /**
@@ -2636,8 +4684,23 @@ export class AccountManager {
    * put, so the common case (every account at the default priority 0) never
    * thrashes. Shared by _select, which enforces it, and eligibility(), which
    * reports it — one predicate so the answer cannot drift from the behaviour.
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
+   * @param {Set<number>|null} [exclude]
    */
-  _preemptedBy(account, model = null, advisorModel = null, exclude = null) {
+  _preemptedBy(account, model = null, advisorModel = null, exclude = null, provider = this._selectingProvider ?? providerOf(account)) {
+    if (this._isManualChoice(account, provider)) return null;
+    return this._outrankedByPriority(account, model, advisorModel, exclude);
+  }
+
+  /** The available account with a strictly lower priority value, whether or not
+   * `account` is the operator's manual choice.
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
+   * @param {string|null} [advisorModel]
+   * @param {Set<number>|null} [exclude] */
+  _outrankedByPriority(account, model = null, advisorModel = null, exclude = null) {
     return this.accounts.find(a => this._isAvailable(a, model, advisorModel)
       && !exclude?.has(a.index)
       && (a.priority || 0) < (account.priority || 0)) || null;
@@ -2652,18 +4715,39 @@ export class AccountManager {
    * available account outranks it on priority. Both are asked here through the
    * same helpers _select uses, so the flag cannot promise more than the selector
    * delivers.
+   *
+   * `manualSwitch` is for the callers that record a manual switch (the switch
+   * endpoint, the switch_account tool): with distributeSessions on, new
+   * conversations never read the manual choice, so it also asks whether a
+   * higher-priority account of the same provider takes them. A status listing or
+   * a session pin, which is routed whatever the priority, does not ask.
+   * @param {number} accountIndex
+   * @param {{manualSwitch?: boolean}} [options]
    * @returns {{eligible: boolean, reason?: string}}
    */
-  eligibility(accountIndex) {
+  eligibility(accountIndex, { manualSwitch = false } = {}) {
     const account = this.accounts[accountIndex];
     if (!account) return { eligible: false, reason: 'no such account' };
     // _isAvailable also clears an expired throttle, so the specific reasons below
     // are only consulted once it has actually said no.
     if (!this._isAvailable(account)) {
+      // Past its threshold, yet one of the subscriptions `preferExtraUsage`
+      // routes to ahead of API capacity, so requests do reach it. Not while
+      // the operator's manual choice rests on another account: the preference
+      // stands aside for that (_preferredExtraUsage). Never true in a fleet
+      // without the key.
+      if (this._preferredFallbackTier(account, null, null, null, providerOf(account))) {
+        const manual = this._manualSelection(null, null, null, providerOf(account));
+        if (!manual || manual.account === account) return { eligible: true };
+      }
       if (account.disabled) return { eligible: false, reason: 'disabled' };
-      if (account.status === 'error') return { eligible: false, reason: 'in an error state and needs a re-login' };
+      if (account.status === 'error') return { eligible: false, reason: isRefused(account) ? 'refused by upstream' : 'in an error state and needs a re-login' };
       if (account.status === 'exhausted') return { eligible: false, reason: 'out of quota' };
       if (account.status === 'throttled') return { eligible: false, reason: 'rate-limited' };
+      const why = this.unavailableReason(account);
+      if (why === 'cordoned') return { eligible: false, reason: 'cordoned, so it takes no new conversations' };
+      if (why === 'capped' || why === 'spend-capped') return { eligible: false, reason: why === 'capped' ? 'at its maxUsage cap' : 'at its maxSpend cap' };
+      if (why === 'entitlement') return { eligible: false, reason: 'refused by its organization for now' };
       return { eligible: false, reason: 'at or above the switch threshold' };
     }
     // Healthy, but a higher-priority account preempts it on the next selection.
@@ -2671,6 +4755,22 @@ export class AccountManager {
     const preemptor = this._preemptedBy(account);
     if (preemptor) {
       return { eligible: false, reason: `outranked by higher-priority account "${preemptor.name}"` };
+    }
+    const sooner = this._soonerResetPreemptor(account);
+    if (sooner) {
+      // Say which clock decided it: an account outranked by one that is about
+      // to end is not explained by a weekly reset its status row does not show.
+      const ending = this._rankingReset(sooner) === sooner.endsAt;
+      return { eligible: false, reason: `outranked by "${sooner.name}", ${ending ? 'which ends sooner' : 'whose weekly quota resets sooner'} (preferSoonestWeeklyReset)` };
+    }
+    // With distributeSessions on, a new conversation is placed within the best
+    // priority tier of its own provider and never reads the manual choice, so
+    // the hold above does not reach it.
+    const placed = manualSwitch && this.distributeSessions
+      ? this._outrankedByPriority(account, null, null, this._excludeOtherProviders(null, providerOf(account)))
+      : null;
+    if (placed) {
+      return { eligible: false, reason: `outranked by higher-priority account "${placed.name}" when distributeSessions places new conversations` };
     }
     return { eligible: true };
   }
@@ -2688,8 +4788,8 @@ export class AccountManager {
   setDistributeSessions(enabled, { drain = true } = {}) {
     const mode = distributionMode(enabled);
     if (mode !== 'off') {
-      // Includes switching BETWEEN 'even' and 'adaptive'. Neither drains: both
-      // keep a session pinned to its account, so only the choice made for the
+      // Includes switching BETWEEN 'even', 'adaptive' and 'load'. None drains:
+      // each keeps a session pinned to its account, so only the choice made for the
       // NEXT new session changes and no running session loses its prompt cache.
       this.distributionMode = mode;
       this.distributeSessions = true;
@@ -2768,6 +4868,86 @@ export class AccountManager {
     return null;
   }
 
+  /** Keep a conversation on the cordoned account its last request was
+   *  served by (accounts[].cordoned), so cordoning an account never moves what
+   *  is running there. Only while that account could serve it but for the
+   *  cordon (`unavailableReason` says `cordoned` and nothing else), and only
+   *  where upstream's own movers would not move it anyway: a governing-window
+   *  rollover and a strictly better-priority account, as for the sessions
+   *  _selectDrainingSession keeps. A conversation with no pin on a cordoned
+   *  account is new to it, and placement reads the account as unavailable.
+   *  @param {string} sessionId @param {Set<number>|null} exclude
+   *  @param {*} model  loosely typed, like the availability checks it feeds
+   *  @param {*} advisorModel */
+  _keepOnCordoned(sessionId, exclude, model, advisorModel) {
+    for (const idx of this.cordonKeeps(sessionId, model)) {
+      const pinned = this.accounts[idx];
+      if (!pinned || exclude?.has(idx)) continue;
+      if (this.unavailableReason(pinned, model, advisorModel) !== 'cordoned') continue;
+      if (this.expiryRouting?.enabled && this.expiryRouting?.preempt
+          && this._pinRolledOver(sessionId, pinned, model)) return null;
+      const betterExists = this.accounts.some(a =>
+        this._isAvailable(a, model, advisorModel) && !exclude?.has(a.index) && (a.priority || 0) < (pinned.priority || 0));
+      if (!betterExists) return pinned;
+    }
+    return null;
+  }
+
+  /** The cordoned accounts a conversation is on, for a request in `model`'s
+   *  family: the account its pin for that family names, when it has one and
+   *  that account is cordoned, and none when it names a healthy one; with no
+   *  pin for the family, the cordoned accounts its other families are on,
+   *  unless one of them is healthy: a first turn in a new family is then new
+   *  work, and goes where any new work goes. So a cordon keeps a conversation
+   *  where it is and never draws it from a healthy account to a cordoned one.
+   *  @param {string} sessionId @param {*} model @returns {Set<number>} */
+  cordonKeeps(sessionId, model) {
+    /** @type {Set<number>} */
+    const keeps = new Set();
+    if (!sessionId || !this.accounts.some(a => a.cordoned)) return keeps;
+    const pinIdx = this.sessionTracker.pinnedAccount(sessionId, this._weeklyBucketFor(model));
+    const pinned = pinIdx != null ? [pinIdx] : this.sessionTracker.pinnedAccounts(sessionId);
+    if (pinIdx == null && pinned.some(idx => this.accounts[idx] && !this.accounts[idx].cordoned)) return keeps;
+    for (const idx of pinned) if (this.accounts[idx]?.cordoned) keeps.add(idx);
+    return keeps;
+  }
+
+  /** How many conversations a cordoned account still has on it: the ones a
+   *  cordon keeps there (pinned to it within the session tracker's known
+   *  window, an hour idle), or the requests still open on it, streams
+   *  included, when there are more of those (a request naming no session has
+   *  no pin, and counts only while it is open). 0 means nothing has run there
+   *  for an hour and nothing is open.
+   *  @param {number} index @param {any} [knownPerAccount] stats().knownPerAccount, when the caller already took it */
+  cordonRemaining(index, knownPerAccount = null) {
+    const account = this.accounts[index];
+    if (!account) return 0;
+    const known = (knownPerAccount ?? this.sessionTracker.stats().knownPerAccount)[index] || 0;
+    return Math.max(known, account.activityOpen || 0);
+  }
+
+  /**
+   * Release the conversations pinned to an account, without taking the account
+   * away from anyone: each is placed again on its next request, by the normal
+   * ranking, which may well put it back. Disabling did this only by removing the
+   * account from service; a higher priority elsewhere only for as long as it
+   * lasts. A session pin or a `TC_ACCT` pin is not an affinity and is left alone.
+   *
+   * `stillCurrent` says the release cannot move traffic by itself: with
+   * distribution off every conversation rests on the current account anyway.
+   *
+   * @param {number} accountIndex
+   * @returns {{ name: string, released: number, stillCurrent: boolean }|null}
+   */
+  releasePins(accountIndex) {
+    const account = this.accounts[accountIndex];
+    if (!account) return null;
+    const released = this.sessionTracker.releaseAccount(accountIndex);
+    console.log(`[TeamClaude] Released ${released} conversation${released === 1 ? '' : 's'} pinned to "${safeLine(account.name, 64)}" (manual)`);
+    const stillCurrent = !this.distributeSessions && this._currentIndexForProvider(providerOf(account)) === accountIndex;
+    return { name: account.name, released, stillCurrent };
+  }
+
   /** How many sessions are still draining (0 when not draining). */
   drainingCount() {
     this._pruneDrain();
@@ -2809,6 +4989,9 @@ export class AccountManager {
    * families it needs: it is diverted for the advisor's sake as often as the
    * executor's, and sharing a cursor with plain requests for the executor's
    * model would have each overwrite the other's and re-log the diversion.
+   * @param {string|null} model
+   * @param {string|null} [advisorModel]
+   * @param {string} [provider]
    */
   _cursorKey(model, advisorModel = null, provider = this._selectingProvider || DEFAULT_PROVIDER) {
     const own = this._routeForModel(model)?.name || (model ? this._weeklyBucketFor(model) : '');
@@ -2833,10 +5016,23 @@ export class AccountManager {
    * and the fleet stays where it is. False for disabled / error / throttled /
    * 5h or shared weekly over threshold, which bar every request and must
    * rotate the fleet as before.
+   *
+   * The request's `exclude` does not decide it. A Fable 429 on the current
+   * account is how its Fable bucket is usually learned to be spent: server.js
+   * adds the account to the request's tried set and retries, so on that retry
+   * the current account is ALWAYS excluded. Reading the exclusion as "barred
+   * outright" moved the global cursor off an account with Opus/Sonnet quota
+   * left every time its Fable bucket ran out, and the other models followed.
+   * An exclusion for a reason that is not model-scoped (a transport error, a
+   * general 429) leaves the account either available for this model or
+   * unavailable for every model, so it still reads false and rotates.
+   * @param {string|null} model
+   * @param {string|null} [advisorModel]
+   * @param {Set<number>|null} [_exclude]  accepted for the callers' symmetry; see above
    */
-  _currentBarredOnlyFor(model, advisorModel = null, exclude = null) {
+  _currentBarredOnlyFor(model, advisorModel = null, _exclude = null) {
     const current = this.accounts[this.currentIndex];
-    return !!model && !!current && !exclude?.has(current.index)
+    return !!model && !!current
       && this._isAvailable(current, null) && !this._isAvailable(current, model, advisorModel);
   }
 
@@ -2871,23 +5067,101 @@ export class AccountManager {
   }
 
   /**
-   * The config key is provisional: #176 proposes a `routingStrategy` enum for
-   * the adjacent drain-concentration problem, and a value such as `"expiry"` is
-   * a plausible home for this behaviour. Enabling changes which accounts
-   * selection considers, so only a literal `true` turns it on and a hand-edited
-   * `"false"` reads as off. `tolerance` is not coerced, because an explicit 0 is
-   * a meaningful setting that clamps to 1, the strictest band.
+   * Earliest-deadline-first routing (opt-in, `preferSoonestWeeklyReset`).
+   * Weekly quota that is not spent before its window resets is lost, so with
+   * this on the router keeps traffic on the available account whose governing
+   * weekly window resets soonest, within the top priority tier. Applied live on
+   * config reload.
+   * @param {boolean} enabled
+   */
+  setPreferSoonestWeeklyReset(enabled) {
+    this.preferSoonestWeeklyReset = enabled === true;
+  }
+
+  /**
+   * The session-reset switch (_switchOnSessionReset), on by default. When an
+   * account's 5-hour window resets and its deadline (its weekly reset, or its
+   * end time when that comes first; see _deadline) is sooner than the current
+   * account's, its provider's cursor moves to it even though the current
+   * account is healthy, and every conversation behind that cursor loses its
+   * prompt cache. Off, the reset only returns the account to rotation: traffic
+   * stays where it is until rotation has to pick, unless
+   * preferSoonestWeeklyReset is on, which moves traffic to the account with
+   * the soonest deadline as soon as it can serve again. Only a literal `false`
+   * turns it off, so a hand-edited `"false"` keeps today's behaviour. Applied
+   * live on config reload.
+   * @param {boolean} enabled
+   */
+  setSwitchOnSessionReset(enabled) {
+    this.switchOnSessionReset = enabled !== false;
+  }
+
+  /**
+   * With `preferSoonestWeeklyReset` on, the available account of the same
+   * priority whose governing weekly window resets soonest, when that is
+   * strictly sooner (by more than a minute, so jitter in reported reset times
+   * cannot flap) than `account`'s own. Null when the knob is off, when
+   * `account`'s reset is unknown, when nothing resets sooner, or when `account`
+   * is the operator's manual choice (_isManualChoice). An account whose reset
+   * is unknown never preempts: it may well reset later.
+   * @param {Record<string, any>|null|undefined} account
+   * @param {any} [model]  as _isAvailable takes it
+   * @param {any} [advisorModel]
+   * @param {Set<number>|null} [exclude]
+   * @returns {Record<string, any>|null}
+   */
+  _soonerResetPreemptor(account, model = null, advisorModel = null, exclude = null) {
+    if (!this.preferSoonestWeeklyReset || !account) return null;
+    if (this._isManualChoice(account)) return null;
+    const now = Date.now();
+    const mine = this._rankingReset(account, model, now);
+    if (!mine) return null;
+    let best = null;
+    let bestReset = mine - SOONER_RESET_MARGIN_MS;
+    for (const a of this.accounts) {
+      if (a === account || exclude?.has(a.index)) continue;
+      if ((a.priority || 0) !== (account.priority || 0)) continue;
+      if (!this._isAvailable(a, model, advisorModel)) continue;
+      const reset = this._rankingReset(a, model, now);
+      if (!reset || reset <= now) continue;
+      if (reset < bestReset) { best = a; bestReset = reset; }
+    }
+    return best;
+  }
+
+  /**
+   * The `adaptiveDistribution` block, already validated (validateAdaptiveConfig).
+   * Applied on every config reload: both learners take the new settings and
+   * keep what they have learned, so a change of `scoring` or of a learner
+   * setting does not start the fleet's estimates over.
+   * @param {object} [adaptive]
+   */
+  setAdaptive(adaptive) {
+    this.burnRateLearner.configure(adaptive);
+    this.concurrencyLearner.configure(adaptive);
+    this._applyAdaptiveSettings();
+    // The status readout's rows were scored with the old settings.
+    this._adaptiveStatsCache = null;
+  }
+
+  /** The fields the manager reads off the adaptive settings directly. */
+  _applyAdaptiveSettings() {
+    // adaptiveDistribution.scoring: 'pressure' scores a placement by expiry
+    // pressure (_placementPressure).
+    this.scoring = this.burnRateLearner.opts.scoring === 'pressure' ? 'pressure' : 'burndown';
+    // Read only under "pressure" (see _fiveHourFactor).
+    this.pressureFiveHour = this.burnRateLearner.opts.pressureFiveHour === true;
+    // Likewise (see _withoutFiveHourSoft).
+    this.fiveHourSoftMargin = this.burnRateLearner.opts.fiveHourSoftMargin;
+  }
+
+  /**
+   * Apply the `expiryRouting` block (see resolveExpiryRouting), at
+   * construction and on every config reload.
    */
   setExpiryRouting(cfg) {
-    const c = cfg || {};
     const wasWatching = !!(this.expiryRouting?.enabled && this.expiryRouting?.preempt);
-    this.expiryRouting = {
-      enabled: c.enabled === true,
-      tolerance: typeof c.tolerance === 'number' && Number.isFinite(c.tolerance)
-        ? Math.max(1, c.tolerance)
-        : 1.5,
-      preempt: typeof c.preempt === 'boolean' ? c.preempt : true,
-    };
+    this.expiryRouting = resolveExpiryRouting(cfg);
     // Nothing survives the knob being off: every observation is dropped when
     // preemption stops and none is written while it is off, so no mechanism
     // state outlives a disabled interval. Turning it back on takes a first
@@ -2977,6 +5251,112 @@ export class AccountManager {
   }
 
   /**
+   * What the "pressure" scoring prices `account` at, per second: the band's own
+   * pressure (`_pressureVariant`), with the states the band leaves open priced so
+   * that every candidate gets a score.
+   *
+   *   known            the band's figure; a reset that has already passed is a
+   *                    fresh window, and nothing left under the caps is 0
+   *   no reading       a fresh window: the room under the caps (1 with none) over
+   *                    one week. Priced at 0 it would starve the roomiest account
+   *   no reset time    the band's own lower bound
+   *   not a number     0
+   *
+   * @param {Record<string, any>} account
+   * @param {string|null} model
+   * @param {number} now
+   * @returns {number}
+   */
+  _placementPressure(account, model = null, now = Date.now()) {
+    const [snapshotAccount] = this._bandSnapshot([account], model, now).accounts;
+    const pressure = pressureOf(snapshotAccount, now);
+    // A fresh window lasts a week unless the account ends first, in which case
+    // the same room has to be spent in the time that is left.
+    const fresh = () => this._freshSpendable(account, model)
+      / ((this._deadline(account, now + WEEKLY_WINDOW_SECONDS * 1000, now) - now) / 1000);
+    switch (pressure.kind) {
+      case 'known': return pressure.value > 0 || snapshotAccount.resetAt > now ? pressure.value : fresh();
+      case 'absent':
+        switch (pressure.reason) {
+          case 'no-utilization': return fresh();
+          case 'no-reset': return pressure.lowerBound ?? 0;
+          default: return 0;
+        }
+      default: return assertNever(pressure, '_placementPressure');
+    }
+  }
+
+  /**
+   * The 5-hour window's utilization while its reset is still ahead, or null: no
+   * reading, no reset time, or a reset that has passed says nothing about the
+   * window the account is in now.
+   * @param {Record<string, any>} account
+   * @param {number} now
+   * @returns {number|null}
+   */
+  _liveFiveHourUse(account, now) {
+    const q = account.quota;
+    return Number.isFinite(q?.unified5h) && q.unified5hReset > now ? q.unified5h : null;
+  }
+
+  /**
+   * `exclude`, widened by the accounts `adaptiveDistribution.fiveHourSoftMargin`
+   * keeps new sessions off: those in the top priority tier whose live 5-hour use
+   * has reached their own 5-hour cap (or a full window, with no cap) less the
+   * margin. Placement otherwise ignores that window until the account becomes
+   * unavailable, and then every session pinned there moves at once and loses its
+   * cache.
+   *
+   * Only under adaptive "pressure" with a margin set, and only while another
+   * account of that tier can take the session: a preference never refuses a
+   * request, and never sends it to a lower priority, which can be a metered key.
+   *
+   * @param {*} exclude  a set or null, loosely typed like _excludeOtherProviders
+   * @param {*} [model]
+   * @param {*} [advisorModel]
+   * @returns {*}
+   */
+  _withoutFiveHourSoft(exclude, model = null, advisorModel = null) {
+    if (!(this.fiveHourSoftMargin > 0) || this.distributionMode !== 'adaptive' || this.scoring !== 'pressure') return exclude;
+    const now = Date.now();
+    const candidates = this.accounts.filter((/** @type {Record<string, any>} */ a) => !exclude?.has(a.index) && this._isAvailable(a, model, advisorModel));
+    if (!candidates.length) return exclude;
+    const topPriority = Math.min(...candidates.map((/** @type {Record<string, any>} */ a) => a.priority || 0));
+    const tier = candidates.filter((/** @type {Record<string, any>} */ a) => (a.priority || 0) === topPriority);
+    const over = tier.filter((/** @type {Record<string, any>} */ a) => {
+      const use = this._liveFiveHourUse(a, now);
+      return use != null && use >= Math.min(this.capFor('unified5h', a) ?? 1, 1) - this.fiveHourSoftMargin;
+    });
+    if (!over.length || over.length === tier.length) return exclude;
+    return new Set([...(exclude ?? []), ...over.map((/** @type {Record<string, any>} */ a) => a.index)]);
+  }
+
+  /**
+   * What `adaptiveDistribution.pressureFiveHour` scales a placement's score by:
+   * the share of the account's 5-hour room still free, under the lower of its
+   * own 5-hour cap and switch threshold. No live reading scales nothing.
+   * @param {Record<string, any>} account
+   * @param {number} now
+   * @returns {number}
+   */
+  _fiveHourFactor(account, now) {
+    const use = this._liveFiveHourUse(account, now);
+    if (use == null) return 1;
+    return fiveHourHeadroomFraction(use, Math.min(this.capFor('unified5h', account) ?? Infinity, this.thresholdFor('unified5h', account)));
+  }
+
+  /**
+   * The room a new window offers `account` for `model`: the lowest of its caps on
+   * the shared weekly and the family bucket, and 1. A cap above 1 reads as 1, as
+   * in the band's own pricing.
+   * @param {Record<string, any>} account
+   * @param {string|null} model
+   */
+  _freshSpendable(account, model) {
+    return Math.max(0, Math.min(1, this.capFor('unified7d', account) ?? 1, this.capFor(this._weeklyBucketFor(model), account) ?? 1));
+  }
+
+  /**
    * Each candidate's pressure as a sort key, positionally aligned with
    * `candidates`. With the knob off the term is absent for every account, so it
    * is inert rather than special-cased: the disabled path is the plain term
@@ -3026,8 +5406,8 @@ export class AccountManager {
    * scoped bucket is the shared weekly — a clock nothing else in the decision
    * consulted. With the knob off it is `_governingWeeklyReset` unconditionally.
    */
-  _rankedReset(account, model) {
-    return this._rankingReset(account, model) || -Infinity;
+  _rankedReset(account, model, now = Date.now()) {
+    return this._rankingReset(account, model, now) || -Infinity;
   }
 
   /**
@@ -3037,10 +5417,53 @@ export class AccountManager {
    * opposite of the probe bias a selection tiebreak wants. Both callers come
    * through here so the two cannot rank on different clocks. Null means "not
    * known here", never "resets at the epoch".
+   *
+   * What comes back is the account's DEADLINE (see _deadline): that weekly
+   * reset, or the account's own end time when it is set and comes first.
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
+   * @param {number} [now]
+   * @returns {number|null}
    */
-  _rankingReset(account, model) {
-    if (!this.expiryRouting.enabled) return this._governingWeeklyReset(account, model);
-    return this._governingWindow(account, model).resetAt ?? null;
+  _rankingReset(account, model, now = Date.now()) {
+    const weekly = this.expiryRouting.enabled
+      ? this._governingWindow(account, model).resetAt ?? null
+      : this._governingWeeklyReset(account, model);
+    return this._deadline(account, weekly, now);
+  }
+
+  /**
+   * The moment `account`'s unspent weekly quota is lost: `weeklyReset`, or the
+   * account's end time (accounts[].endsAt) when that is still ahead and comes
+   * first. Quota left when a subscription ends is lost exactly as quota left at
+   * a weekly reset is, so every reader that ranks accounts by how soon their
+   * quota expires, or prices it per second remaining, takes the reset it would
+   * have used through here: the reset tiebreak and preferSoonestWeeklyReset
+   * (_rankingReset), the adaptive tiebreak, and the pressure ratio
+   * (_bandSnapshot, _placementPressure).
+   *
+   * Ranking only. An end time that has passed changes nothing here, and nothing
+   * reads this to decide whether an account may serve: what an ended
+   * subscription does is reported by upstream and handled where that arrives.
+   * Without an end time the argument comes back untouched, so an account that
+   * sets none is ranked exactly as before.
+   *
+   * Not applied to _governingWindow itself: rollover detection compares that
+   * window's reset against the one it last saw, and an end time is not a roll.
+   * @param {Record<string, any>} account
+   * @param {number|null|undefined} weeklyReset  epoch ms, or unknown
+   * @param {number} [now]
+   * @returns {number|null}
+   */
+  _deadline(account, weeklyReset, now = Date.now()) {
+    const endsAt = account.endsAt;
+    if (typeof endsAt !== 'number' || !(endsAt > now)) return weeklyReset ?? null;
+    if (weeklyReset) return Math.min(weeklyReset, endsAt);
+    // No weekly reset known: it is at most a week away, so an end time beyond
+    // that says nothing sooner, and taking it would rank the account behind
+    // every one with a real reset and price its room over a longer span than
+    // the window can last.
+    return endsAt < now + WEEKLY_WINDOW_SECONDS * 1000 ? endsAt : null;
   }
 
   /**
@@ -3094,7 +5517,7 @@ export class AccountManager {
       enabled: !!this.expiryRouting.enabled,
       tolerance: this.expiryRouting.tolerance,
       accounts: candidates.map(a => {
-        const { utilization: used, resetAt: reset } = this._governingWindow(a, model);
+        const { window, utilization: used, resetAt: reset } = this._governingWindow(a, model);
         return {
           index: a.index,
           priority: a.priority || 0,
@@ -3102,10 +5525,50 @@ export class AccountManager {
           // name it `utilization-not-finite`; coercing to null would report it
           // as a window nobody has reported yet, which wants a different action.
           utilization: typeof used === 'number' ? used : (used == null ? null : NaN),
-          resetAt: typeof reset === 'number' && reset ? reset : null,
+          // The ratio's denominator is the time left to spend the window, which
+          // an account about to end has less of than its reset says.
+          resetAt: this._deadline(a, typeof reset === 'number' && reset ? reset : null, now),
+          limit: this._spendLimit(a, window, used),
         };
       }),
     };
+  }
+
+  /**
+   * How far `account`'s governing window may be spent under its `maxUsage`
+   * caps, as a level of that window, or null when nothing caps it. A family
+   * window is bound by its own cap and by the shared weekly's, since family
+   * spend meters into both (see capExceeded): the room is the smaller of the
+   * two, expressed on the family window's scale. An unread shared weekly
+   * still bounds it by the cap alone, the most room any reading could leave,
+   * unless the plan states it meters no weekly. Uncapped accounts get null,
+   * so their pressure is unchanged.
+   *
+   * @param {Record<string, any>} account
+   * @param {string} window  the key _governingWindow resolved
+   * @param {unknown} used   that window's utilization
+   * @returns {number|null}
+   */
+  _spendLimit(account, window, used) {
+    if (account.maxUsage == null) return null;
+    // A learned scoped bucket stands in for a family the shared weekly meters,
+    // so the shared weekly's cap is the one that applies to it.
+    const key = window.startsWith('scoped:') ? 'unified7d' : window;
+    let limit = this.capFor(key, account);
+    if (key !== 'unified7d' && typeof used === 'number') {
+      const capWeekly = this.capFor('unified7d', account);
+      const weekly = account.quota.unified7d;
+      if (capWeekly != null && typeof weekly === 'number') {
+        limit = Math.min(limit ?? 1, used + Math.max(0, capWeekly - weekly));
+      } else if (capWeekly != null && weekly == null && account.quota.weeklyWindowStated !== false) {
+        // Unread is unknown, not zero, but the bound needs no reading: a
+        // utilization is never below 0, so the room under the shared weekly
+        // cap is at most the cap itself. A plan that states no weekly window
+        // (a Team seat) has no shared weekly for family spend to count against.
+        limit = Math.min(limit ?? 1, used + capWeekly);
+      }
+    }
+    return limit;
   }
 
   /**
@@ -3133,6 +5596,13 @@ export class AccountManager {
       if (obs.idx == null) {
         const back = findHeld(obs.unescaped, h => h.idx === account.index);
         if (back) {
+          // Both kinds are handed back alike; the switch makes a new kind fail the typecheck here.
+          switch (back.kind) {
+            case 'preemption':
+            case 'hand-back':
+              break;
+            default: assertNever(back, '_restOn');
+          }
           this._moveObs(obs, account.index);
           obs.windows = back.windows;
           obs.handedBack = new Map(Object.entries(this._accountWindows(account)));
@@ -3155,16 +5625,16 @@ export class AccountManager {
       // push takes the stamp of the move that escaped the roll, and only a stay
       // under that stamp releases it. At most one roll per account, the newest:
       // a later escape was read after the earlier one's window had rolled.
-      if (owed) obs.unescaped = { ...owed, gen: obs.gen, prev: dropHeld(obs.unescaped, owed.idx) };
+      if (owed) obs.unescaped = { kind: 'preemption', ...owed, gen: obs.gen, prev: dropHeld(obs.unescaped, owed.idx) };
       // Established whole, from every window the account presents, so a window
       // that comes back is a first sight rather than a stale value read as a jump.
       obs.windows = new Map(Object.entries(this._accountWindows(account)));
       return;
     }
     const win = this._governingWindow(account, model);
-    // Redundant with _jumped's own null check, and kept because "there is
-    // nothing to record" says something different from "what was recorded is
-    // unusable".
+    // Not redundant with _jumped's null check. With no reset _jumped reports no
+    // jump, so the write below would replace the recorded reset with null and
+    // the window after a null gap would have nothing to be measured against.
     if (win.resetAt == null) return;
     // NEVER FORWARD OVER A ROLL THIS CHOICE HAS NOT ESCAPED. The window has
     // jumped since the reading was taken, so the preemption did not stick.
@@ -3210,6 +5680,13 @@ export class AccountManager {
       // at a null index for _anyJumped to have rolled.
       const owed = findHeld(obs.unescaped, h => h.idx === account.index);
       if (owed) {
+        // Both kinds are handed back alike; the switch makes a new kind fail the typecheck here.
+        switch (owed.kind) {
+          case 'preemption':
+          case 'hand-back':
+            break;
+          default: assertNever(owed, '_firstSightOn');
+        }
         // The account the hand-back LEAVES may have rolled under the traffic that
         // rested on it, and the restore below replaces its reading. That roll is
         // an escape like any other, so it is chained rather than discarded.
@@ -3232,7 +5709,7 @@ export class AccountManager {
         // served at the account it returns to is no evidence about the one it
         // left. Only a stay served on that account releases it, or a return that
         // restores it, which is matched on index and needs no stamp.
-        if (displaced) obs.unescaped = { ...displaced, gen: null, prev: dropHeld(obs.unescaped, displaced.idx) };
+        if (displaced) obs.unescaped = { kind: 'hand-back', ...displaced, prev: dropHeld(obs.unescaped, displaced.idx) };
         return;
       }
       if (this._anyJumped(obs.windows, this.accounts[obs.idx])) return;
@@ -3332,7 +5809,13 @@ export class AccountManager {
   _releaseHeld(obs, account, carried, provider) {
     if (!obs || carried == null) return;
     if (obs.idx !== account.index || obs.gen !== carried) return;
-    const owed = findHeld(obs.unescaped, h => h.gen === carried);
+    const owed = findHeld(obs.unescaped, h => {
+      switch (h.kind) {
+        case 'preemption': return h.gen === carried;
+        case 'hand-back': return false;
+        default: return assertNever(h, '_releaseHeld');
+      }
+    });
     // A serve settles a roll held against the very account it was served at,
     // whatever move stamped it: a borrowed walk can leave the reading resting on
     // an account the chain still owes without any move of ours, and being served
@@ -3505,6 +5988,7 @@ export class AccountManager {
    * route — or a route that lists no accounts — it falls back to the per-account
    * `models` ownership claim (deprecated — use `routes` instead). */
   _routeAllows(account, model) {
+    if (account.localAI && !this._localAIClaims(account, model)) return false;
     const route = this._routeForModel(model);
     if (route && route.accounts.length) {
       return route.accounts.includes(account.name) || route.accounts.includes(String(account.index));
@@ -3512,13 +5996,37 @@ export class AccountManager {
     return this._accountOwnsModel(account, model);
   }
 
+  /**
+   * Whether a local-AI account (accounts[].localAI) is asked for `model`:
+   * the first route matching the model lists it by name or index, or, with no
+   * such route listing accounts, its `modelMap` maps the model. A request
+   * that names no model is never one. This is what keeps the local instance
+   * opt-in: nothing reaches it that the operator did not send there.
+   * @param {Record<string, any>} account
+   * @param {string|null|undefined} model
+   * @returns {boolean}
+   */
+  _localAIClaims(account, model) {
+    if (!model) return false;
+    const route = this._routeForModel(model);
+    if (route && route.accounts.length) {
+      return route.accounts.includes(account.name) || route.accounts.includes(String(account.index));
+    }
+    return !!(account.modelMap && Object.hasOwn(account.modelMap, model) && typeof account.modelMap[model] === 'string');
+  }
+
   /** @deprecated Use `routes` with an `accounts` list instead.
-   *  Returns true if no account claims model ownership, or this account does. */
+   *  Returns true if no account claims model ownership, or this account does.
+   *  A local-AI account's `modelMap` claims the models it maps the same way:
+   *  a model mapped to the local instance is served there, not by the fleet. */
   _accountOwnsModel(account, model) {
+    const claims = (/** @type {Record<string, any>} */ a) => !!(
+      (a.models && a.models.some((/** @type {string} */ m) => modelMatches(m, model)))
+      || (a.localAI && model && a.modelMap && Object.hasOwn(a.modelMap, model) && typeof a.modelMap[model] === 'string'));
     for (const a of this.accounts) {
-      if (a.models && a.models.some(m => modelMatches(m, model))) {
+      if (claims(a)) {
         // Some other account owns this model — this account must own it too.
-        return !!(account.models && account.models.some(m => modelMatches(m, model)));
+        return claims(account);
       }
     }
     return true; // no one claims ownership → any account is fine
@@ -3627,7 +6135,9 @@ export class AccountManager {
    * pin wins, else an auto fable/sonnet family pin (only when no configured route
    * covers the model). For an advisor request the executor's pin wins (it is the
    * bulk of the spend); the advisor model's pin applies only when nothing pins
-   * the executor. Returns null when nothing is pinned for this model. */
+   * the executor. Returns null when nothing is pinned for this model.
+   * @param {string|null} model
+   * @param {string|null} [advisorModel] */
   _pinnedAccountForModel(model, advisorModel = null) {
     return this._pinnedFor(model)
       || (advisorModel ? this._pinnedFor(advisorModel) : null);
@@ -3656,7 +6166,9 @@ export class AccountManager {
    *
    * `sessionWindowStated` is deliberately not touched here: it records whether
    * the subscription meters a session window at all, which an expired window
-   * says nothing about (see _updateCodexQuota).
+   * says nothing about (see noteSessionWindow). It is read, though: on a plan
+   * that meters none, a session reading with no reset is cleared, and one that
+   * runs out is a session reset only if it was gating the account.
    * @returns {{changed: boolean, session: boolean}} what was cleared.
    */
   _clearExpiredQuotas(account) {
@@ -3664,6 +6176,7 @@ export class AccountManager {
     const now = Date.now();
     let changed = false;
     let session = false;
+    const noSessionWindow = q.sessionWindowStated === false;
 
     // Clear expired unified quotas
     if (q.unified5h != null && q.unified5hReset && now >= q.unified5hReset) {
@@ -3676,7 +6189,17 @@ export class AccountManager {
       // dashboard polling every 5s the rule almost never ran (#275). The flag
       // outlives the observation: only refreshExpiredQuotas clears it, and with
       // the feature on only when a request drives that call.
-      account.sessionResetPending = true;
+      // On a plan that meters no session window the reading that ran out was
+      // left from before the change, and no fresh five-hour allowance follows
+      // it. It is still a reset when that reading was gating the account (at
+      // its threshold or its `maxUsage` cap): the expiry returns the account
+      // to rotation just as a reset does, and the switch rule is what moves
+      // traffic onto a weekly window that lapses sooner. Below both, the
+      // account was in rotation all along and nothing changed for the rule.
+      if (!noSessionWindow || this._sessionReadingGates(account)) {
+        account.sessionResetPending = true;
+        session = true;
+      }
       q.unified5h = null;
       q.unified5hReset = null;
       q.unified5hSeenAt = null;
@@ -3685,7 +6208,19 @@ export class AccountManager {
       q.unifiedStatus = null;
       q.unifiedStatusSeenAt = null;
       changed = true;
-      session = true;
+    } else if (noSessionWindow && q.unified5h != null && !q.unified5hReset) {
+      // A session reading with no reset on a plan that meters no session
+      // window. An idle metered account reads 0% with no reset (no window
+      // running), and a response after the 5-hour limit is lifted records the
+      // fact but leaves the reading (see noteSessionWindow). With no reset it
+      // would never expire, and with the probe off nothing else clears it, so
+      // a Session row would read 0% for good; a spent one would gate the
+      // account with nothing ever to release it. So it goes. A reading with a
+      // reset still to come is left to that reset: one response is weaker
+      // evidence than the probe.
+      q.unified5h = null;
+      q.unified5hSeenAt = null;
+      changed = true;
     }
     if (q.unified7d != null && q.unified7dReset && now >= q.unified7dReset) {
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" weekly quota reset`);
@@ -3733,6 +6268,14 @@ export class AccountManager {
       // so a reading is never discarded before it has had a window to prove out.
       if (!q[seenField]) { q[seenField] = now; continue; }
       if (now < q[seenField] + this.familyStaleMs) continue;
+      // A reading at the operator's cap is different: the cap is a decision,
+      // not an estimate a fresh request could correct, and usage cannot fall
+      // before the window resets. Revalidating it would send a request past the
+      // cap every staleness period, so it holds until its reset clears it above
+      // — or, with no reset known, for one weekly window after it was seen.
+      const cap = this.capFor(key, account);
+      if (cap != null && q[key] >= cap
+        && (q[`${key}Reset`] || now < q[seenField] + CAPPED_FAMILY_HOLD_MS)) continue;
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" ${label} weekly reading is stale — revalidating on the next ${label} request`);
       q[key] = null;
       q[`${key}Reset`] = null;
@@ -3783,9 +6326,10 @@ export class AccountManager {
    * the view instantly rather than waiting for the next request.
    *
    * When an account's session quota resets, it may have become the better
-   * choice — switch to it if its weekly limit expires sooner than the current
-   * account's (and it still has weekly quota), so we spend the quota closest to
-   * refreshing first.
+   * choice — switch to it if its deadline (its weekly reset, or its end time
+   * when that comes first; see _deadline) is sooner than the current account's
+   * (and it still has weekly quota), so we spend the quota closest to expiring
+   * first.
    */
   /**
    * Clear windows whose reset has passed, WITHOUT the session-reset switch.
@@ -3822,6 +6366,18 @@ export class AccountManager {
     // request that cannot be sent there settles nothing and leaves the event too.
     const spends = !this.expiryRouting.enabled
       || (scope != null && canRouteTo(this.accounts[this.currentIndex]));
+    // The knob-off scope above drops the provider partition the walk already
+    // applied to its exclusion set. Inside a walk the partition still holds: a
+    // request spends only the events its own provider can act on, and the other
+    // provider's stay pending for its own next request. A poll or a direct caller
+    // has no walk, and spends every provider's events on sight as it always has;
+    // the switch then weighs each provider's against the account that provider's
+    // traffic is on - its own cursor or, where it has none, the shared cursor's
+    // account when that can serve it - and leaves a provider with none to its
+    // walk (see _switchOnSessionReset).
+    const partition = !this.expiryRouting?.enabled && this._selectingProvider != null
+      ? this._excludeOtherProviders(null, this._selectingProvider)
+      : null;
     const sessionReset = [];
     for (const account of this.accounts) {
       const r = this._clearExpiredQuotas(account);
@@ -3832,6 +6388,7 @@ export class AccountManager {
       // the flag for one that cannot leaves the next nothing to act on. Read
       // after _clearExpiredQuotas, since before it every account refuses.
       if (scope != null && !canRouteTo(account)) continue;
+      if (partition?.has(account.index)) continue;
       // The flag, not r.session: a status read may have cleared the window
       // seconds earlier, and the rule still has to run. Cleared here rather
       // than where the window is, so that a read cannot swallow the event.
@@ -3844,33 +6401,122 @@ export class AccountManager {
     // the switch runs the same `_isAvailable(acc)` the knob-off path runs; a
     // model-scoped filter there is a live routing change on the path that
     // promises none.
-    if (sessionReset.length) {
-      this._switchOnSessionReset(sessionReset, this.expiryRouting.enabled ? model : null, scope, adv);
+    if (sessionReset.length && this.switchOnSessionReset) {
+      this._switchOnSessionReset(sessionReset, this.expiryRouting.enabled ? model : null, scope ?? partition, adv);
     }
     return changed;
   }
 
   /**
    * Given accounts whose session quota just reset, switch to the one whose
-   * weekly limit expires soonest — but only if that is sooner than the current
-   * account's weekly limit and the account still has weekly quota to spend.
+   * deadline is soonest (its weekly reset, or its end time when that comes
+   * first; see _deadline) — but only if that is sooner than the current
+   * account's deadline and the account still has weekly quota to spend.
+   *
+   * `incumbent` is set only by the provider split below, on a poll or with the
+   * cursor on a manual choice: the account another provider's traffic starts
+   * from - the account its cursor rests on or, on a poll, the shared cursor's
+   * account (where the shared provider's run left it, or failing that where it
+   * rested before) when it has no cursor of its own - which that provider's
+   * candidates are weighed against; the switch then moves that provider's
+   * cursor, not the shared one. The split hands no model, advisor model or
+   * exclusion set with it. `heldRun` is the split's first run: the shared
+   * cursor's own provider's candidates, with the caller's arguments.
+   * @param {any[]} candidates
+   * @param {*} [model]
+   * @param {*} [exclude]
+   * @param {*} [advisorModel]
+   * @param {*} [incumbent]
+   * @param {boolean} [heldRun]
    */
-  _switchOnSessionReset(candidates, model = null, exclude = null, advisorModel = null) {
-    const current = this.accounts[this.currentIndex];
-    // Need a known weekly reset on the current account to compare against;
-    // if it is unknown we are still probing it, so leave it alone. Read through
-    // the ranking so the account is compared on the window that governs THIS
-    // request; with the knob off that is the shared weekly.
+  _switchOnSessionReset(candidates, model = null, exclude = null, advisorModel = null, incumbent = null, heldRun = false) {
+    const current = incumbent ?? this.accounts[this.currentIndex];
+    // With expiry routing off (the default), a poll - the TUI repaint, GET
+    // /teamclaude/quota, get_quota, startup - spends every provider's resets at
+    // once (with it on, a poll spends none: see refreshExpiredQuotas), and the
+    // shared cursor is one provider's: the provider of the account it rests on.
+    // That provider's run goes first, so every other provider is weighed after
+    // the shared cursor has moved as far as this poll moves it. Another
+    // provider's reset moves that provider's own cursor - the one its next walk
+    // borrows - and never the shared one. Each such provider is weighed against
+    // its OWN incumbent: the account its cursor rests on or, with no cursor of
+    // its own (none yet, or one left on another provider's account), the shared
+    // cursor's account when that can serve it - a shared API key, where that
+    // provider's next walk starts - and failing that the account the shared
+    // cursor rested on before this poll, when that can serve it, which a
+    // request of that provider arriving first would have weighed it against.
+    // That fallback is not taken while selectActiveAccount runs: there the
+    // shared cursor has not been placed yet (it is the constructor's index 0,
+    // which no traffic rests on), and the start is picked after the poll. Its
+    // reset, priority and rank are what a candidate has to beat, never an
+    // account of a different fleet. Weighed in one field with the shared
+    // cursor's account, a Codex account resetting in two days took the shared
+    // cursor from a Claude account resetting in five, and the Codex cursor with
+    // it, off a Codex account resetting in one. A provider with none of these
+    // has no incumbent to compare against and is left to its walk, as an
+    // unknown reset below leaves the current account alone: that walk starts
+    // from an account it cannot be sent to, and picks on merit.
+    // A request's walk is not split, except under a manual choice (below): it
+    // weighs its candidates against the slot it walks from. That slot can be
+    // another provider's account (any walk of a provider with no cursor of its
+    // own), and the candidates can include an API key that reads as another
+    // provider's, so on a request a Codex reset can still be weighed against a
+    // Claude account.
+    // A manual choice outranks the automatic rankings for its own provider's
+    // traffic (docs/usage.md), and moving onto a sooner-resetting account is one
+    // of them - the line _preemptedBy draws for priority; like it, this one
+    // leaves availability to the request walk, which moves off a choice that can
+    // no longer serve. So with the cursor on the choice, the switch takes no
+    // candidate of the choice's provider and never moves the shared cursor, on
+    // a request as on a poll; another provider's candidates are split off as
+    // above, and fall back to the shared cursor's account on a poll only (a
+    // request that brings such a provider's reset with no cursor for it spends
+    // the reset unacted on). Without that it moved the cursor off the
+    // operator's pick, and _setCurrent dropped the choice with it: on a
+    // request, and with expiry routing off on every poll too.
+    // Handed no model, advisor model or exclusion set: that cursor serves
+    // every request of its provider behind this one, so moving it is a
+    // decision for the whole cursor, never narrowed by one request's model or
+    // attempt: a model-agnostic view, the shared weekly window and no route,
+    // as the switch takes with expiry routing off. A request can get here - a
+    // shared API key tagged for Codex passes a Claude request's partition and
+    // brings its reset along - and that request's model would draw the Codex
+    // band over the accounts a Claude route admits. (Its exclusion set changes
+    // nothing: the candidates it brings were already filtered by its exclusion
+    // set and model.)
+    const manual = !incumbent && this._isManualChoice(current);
+    const poll = this._selectingProvider == null;
+    if (!incumbent && !heldRun && current && (manual || poll)) {
+      const held = providerOf(current);
+      if (!manual) this._switchOnSessionReset(candidates.filter(acc => providerOf(acc) === held), model, exclude, advisorModel, null, true);
+      const shared = this.accounts[this.currentIndex];
+      for (const provider of new Set(candidates.map(providerOf))) {
+        if (provider === held) continue;
+        let own = this.accounts[this.providerCursors.get(provider) ?? -1];
+        if (!own || providerOf(own) !== provider) {
+          own = !poll || this._startingUp ? null
+            : canServeProvider(shared, provider) ? shared : canServeProvider(current, provider) ? current : null;
+        }
+        if (!own) continue;
+        this._switchOnSessionReset(candidates.filter(acc => providerOf(acc) === provider), null, null, null, own);
+      }
+      return;
+    }
+    // Need a known deadline on the current account to compare against; if it
+    // is unknown we are still probing it, so leave it alone. Read through the
+    // ranking so the account is compared on the window that governs THIS
+    // request (with the knob off, the shared weekly), or on its end time when
+    // that comes first.
     const currentReset = current && this._rankingReset(current, model);
     if (!current || currentReset == null) return;
 
-    // Only accounts whose weekly expires sooner than the current one's are
-    // candidates: the "and weekly expires sooner" half of what this function is
-    // for. Kept separate from the ranking, so the ranking can change without
-    // moving the trigger.
+    // Only accounts whose deadline is sooner than the current one's are
+    // candidates: the "and weekly expires sooner" (or "it ends sooner") half of
+    // what this function is for. Kept separate from the ranking, so the ranking
+    // can change without moving the trigger.
     const eligible = [];
     for (const acc of candidates) {
-      if (acc.index === this.currentIndex) continue;
+      if (acc.index === current.index) continue;
       // An account this request cannot be sent to decides nothing about where it
       // goes. Kept here as well as in refreshExpiredQuotas, so a caller that does
       // not filter first gets the same answer.
@@ -3884,9 +6530,9 @@ export class AccountManager {
       if (!this._isAvailable(acc, model, advisorModel)) continue; // enough session & weekly quota left
       // Don't demote to a lower-priority (higher value) account on a reset.
       if ((acc.priority || 0) > (current.priority || 0)) continue;
-      const weekly = this._rankingReset(acc, model);
-      if (weekly == null) continue; // need a known weekly to compare
-      if (weekly < currentReset) eligible.push(acc);
+      const deadline = this._rankingReset(acc, model);
+      if (deadline == null) continue; // need a known deadline to compare
+      if (deadline < currentReset) eligible.push(acc);
     }
     if (!eligible.length) return;
 
@@ -3906,17 +6552,21 @@ export class AccountManager {
       // through the same function, so the two cannot disagree about which of two
       // accounts is worth more.
       if (mine < theirs
-        || (mine === theirs && this._rankedReset(acc, model) < this._rankedReset(best, model))) best = acc;
+        || (mine === theirs && this._rankedReset(acc, model, now) < this._rankedReset(best, model, now))) best = acc;
     }
 
     // TWO guards, different properties, neither implying the other, and NOT
     // drawn over the same fleet. The rank comparison weighs `best` against the
     // account the cursor is on, both of which THIS REQUEST reached, so it is
-    // measured on what this request can be sent to; and it says this switch
-    // leaves no strictly better account behind, which membership does not claim
-    // once a lower tier passes through unbanded. Band membership says the
-    // account is worth spending at all, and the only thing the answer does here
-    // is move the CURSOR, which serves every request behind this one. So it is
+    // measured on what this request can be sent to - except in another
+    // provider's run (`incumbent`), where both ends are that provider's cursor
+    // fleet, compared with no model: `best` is still one this request could
+    // reach (the caller passes only those), the cursor's account need not be.
+    // And it says this switch leaves no strictly better account behind, which
+    // membership does not claim once a lower tier passes through unbanded.
+    // Band membership says the account is worth spending at all, and the only
+    // thing the answer does here is move the CURSOR, which serves every
+    // request behind this one. So it is
     // drawn over the fleet that cursor serves: the request's provider partition,
     // narrowed by the model filter _bandedCandidates already applies, and never
     // by the accounts this one attempt has tried. An account a 429 pushed this
@@ -3927,27 +6577,54 @@ export class AccountManager {
     // The provider comes from the walk in progress, as it does in _cursorKey; a
     // direct caller has none and means the default fleet. Kept inside the `&&`
     // rather than hoisted, so the knob-off path evaluates none of it.
+    // Another provider's cursor serves that provider's fleet, so its band is
+    // drawn over that partition, its incumbent's. An incumbent that is the
+    // shared cursor's API key, a fallback only a poll takes, reads as Claude's:
+    // the band is then Claude's, a Codex `best` is not in it, and the run
+    // returns. With expiry routing on a poll spends no reset, so only a direct
+    // caller reaches the band with one.
     if (this.expiryRouting.enabled && !this._bandedCandidates(
-      this._excludeOtherProviders(null, this._selectingProvider || DEFAULT_PROVIDER),
+      this._excludeOtherProviders(null, incumbent ? providerOf(incumbent) : (this._selectingProvider || DEFAULT_PROVIDER)),
       model, advisorModel).includes(best)) return;
     // Strictly worse than what we are on: stay. Equal keeps the reset tiebreak
     // that got us here, and with expiry routing off every rank is absent and
     // equal, so this cannot fire at all.
     if (rankOf.get(best.index) > rankOf.get(current.index)) return;
+    // Say which clock decided it, as eligibility() does: an account taken for
+    // its end time is not explained by a weekly reset that comes later.
+    const why = this._rankingReset(best, model) === best.endsAt ? 'it ends sooner' : 'weekly expires sooner';
+    // Another provider's account, on a poll or while the cursor holds a manual
+    // choice: move only that provider's cursor, so its next walk starts there.
+    if (incumbent) {
+      this.providerCursors.set(providerOf(best), best.index);
+      this._beginRamp(best);
+      console.log(`[TeamClaude] Account "${best.name}" session quota reset and ${why} — its provider's traffic switches to it`);
+      return;
+    }
     // Aiming, like every other cursor move: the reading was taken before this
     // function ran and is left where it is, so a request pushed off here and
     // failed back onto the same account still finds the roll waiting.
     this._setCurrent(best);
     this._beginRamp(best);
-    console.log(`[TeamClaude] Account "${best.name}" session quota reset and weekly expires sooner — switching to it`);
+    console.log(`[TeamClaude] Account "${best.name}" session quota reset and ${why} — switching to it`);
   }
 
-  _isNearQuota(account, model = null) {
+  /**
+   * The quota bucket whose switch threshold this account is over:
+   * 'unified5h', the governing weekly bucket's name ('unified7d' or a
+   * family bucket), 'tokens' or 'requests' — or null when every bucket
+   * is under. Log sites print this bucket beside its own number, so the
+   * number shown is the number that fired, never a different bucket's.
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
+   * @returns {string|null}
+   */
+  _nearQuotaBucket(account, model = null) {
     const q = account.quota;
     this._clearExpiredQuotas(account);
 
     // Shared 5-hour bucket gates every request regardless of model.
-    if (q.unified5h != null && q.unified5h >= this.thresholdFor('unified5h', account)) return true;
+    if (q.unified5h != null && q.unified5h >= this.thresholdFor('unified5h', account)) return 'unified5h';
 
     // The HIGHER of the weekly bucket that GOVERNS this model and the shared
     // weekly one. Fable and Sonnet meter their own quota, so a spent Fable
@@ -3957,20 +6634,96 @@ export class AccountManager {
     // ratcheting further past that cap. When the family bucket isn't reported
     // (e.g. the plan doesn't expose it) the shared one answers alone.
     const weeklyVal = this._governingWeekly(account, model);
-    if (weeklyVal != null && weeklyVal >= this.thresholdFor(this._weeklyBucketFor(model), account)) return true;
+    if (weeklyVal != null && weeklyVal >= this.thresholdFor(this._weeklyBucketFor(model), account)) {
+      return this._weeklyBucketFor(model);
+    }
 
     // Standard quotas (API key accounts)
     if (q.tokensLimit != null && q.tokensRemaining != null) {
       const used = 1 - (q.tokensRemaining / q.tokensLimit);
-      if (used >= this.thresholdFor('tokens', account)) return true;
+      if (used >= this.thresholdFor('tokens', account)) return 'tokens';
     }
 
     if (q.requestsLimit != null && q.requestsRemaining != null) {
       const used = 1 - (q.requestsRemaining / q.requestsLimit);
-      if (used >= this.thresholdFor('requests', account)) return true;
+      if (used >= this.thresholdFor('requests', account)) return 'requests';
     }
 
-    return false;
+    return null;
+  }
+
+  /** @param {Record<string, any>} account
+   * @param {string|null} [model]
+   * @returns {boolean} */
+  _isNearQuota(account, model = null) {
+    return this._nearQuotaBucket(account, model) != null;
+  }
+
+  /**
+   * The readings that hold `account` out of rotation for `model`, when the
+   * switch threshold on a WEEKLY reading is what holds it. Null when it is
+   * serving, when something other than the threshold bars it (disabled, a cap,
+   * an error: whatever unavailableReason reports ahead of `quota`), or when
+   * only its 5-hour, token or request reading is over. A rate-limit hold is the
+   * exception: the proxy usually learns of upstream's 5-hour wall from the 429
+   * that arms one, and a reset lifts the hold too (the redeemer clears it), so
+   * the readings behind the hold decide whether the account stays out.
+   *
+   * For the reset redeemer (#685): selection stops using an account at its
+   * threshold, so a busy fleet parks every account just short of upstream's own
+   * limit, and upstream never reports the wall the redeemer was waiting for.
+   * This is the comparison _nearQuotaBucket makes — the family bucket and the
+   * shared weekly, each against the threshold of the bucket that governs the
+   * model — but it names every reading that is over rather than the first,
+   * because a reset has to clear all of them to return the account to service.
+   * A 5-hour reading that is over as well is listed last; a learned scoped
+   * bucket is listed as `scopedWeekly`.
+   *
+   * @param {Record<string, any>} account
+   * @param {string|null} [model]
+   * @returns {string[]|null}
+   */
+  weeklyParkedBuckets(account, model = null) {
+    const reason = this.unavailableReason(account, model);
+    if (reason !== 'quota' && !(reason === 'throttled' && this._isNearQuota(account, model))) return null;
+    const q = account.quota;
+    const key = this._weeklyBucketFor(model);
+    const threshold = this.thresholdFor(key, account);
+    const over = (/** @type {unknown} */ v) => typeof v === 'number' && v >= threshold;
+    /** @type {string[]} */
+    const buckets = [];
+    if (over(q.unified7d)) buckets.push('unified7d');
+    // As in _governingWeekly: a dedicated family bucket gates beside the shared
+    // weekly; without one, a learned scoped bucket for the family does.
+    if (key !== 'unified7d') { if (over(q[key])) buckets.push(key); }
+    else if (over(this._scopedWeekly(account, model)?.utilization)) buckets.push('scopedWeekly');
+    if (!buckets.length) return null;
+    if (q.unified5h != null && q.unified5h >= this.thresholdFor('unified5h', account)) buckets.push('unified5h');
+    return buckets;
+  }
+
+  /**
+   * One bucket's utilization as a rounded percent, or null when unknown —
+   * the number a log line names next to the bucket _isNearQuota returned.
+   * The weekly case re-reads the governing value (the tighter of a family
+   * bucket and the shared weekly), so a family-capped account prints the
+   * family number, not the shared one.
+   * @param {Record<string, any>} account
+   * @param {string} bucket
+   * @param {string|null} [model]
+   * @returns {number|null}
+   */
+  _bucketPct(account, bucket, model = null) {
+    const q = account.quota;
+    if (bucket === 'unified5h') return q.unified5h == null ? null : Math.round(q.unified5h * 100);
+    if (bucket === 'tokens' && q.tokensLimit != null && q.tokensRemaining != null) {
+      return Math.round((1 - q.tokensRemaining / q.tokensLimit) * 100);
+    }
+    if (bucket === 'requests' && q.requestsLimit != null && q.requestsRemaining != null) {
+      return Math.round((1 - q.requestsRemaining / q.requestsLimit) * 100);
+    }
+    const weekly = this._governingWeekly(account, model);
+    return weekly == null ? null : Math.round(weekly * 100);
   }
 
   /**
@@ -4008,10 +6761,13 @@ export class AccountManager {
       // bucket), so a Fable request spends the account whose Fable window
       // refreshes soonest while preserving accounts that reset later for
       // Opus/Sonnet. Unknown reset sorts first so we probe and fill it in.
-      const weeklyReset = this._rankedReset(account, model);
-      if (priority < bestPriority
-          || (priority === bestPriority && pressure < bestPressure)
-          || (priority === bestPriority && pressure === bestPressure && weeklyReset < bestReset)) {
+      const weeklyReset = this._rankedReset(account, model, now);
+      // With preferSoonestWeeklyReset on, the reset outranks pressure: spend
+      // the window that expires first (earliest deadline first).
+      const better = this.preferSoonestWeeklyReset
+        ? (weeklyReset < bestReset || (weeklyReset === bestReset && pressure < bestPressure))
+        : (pressure < bestPressure || (pressure === bestPressure && weeklyReset < bestReset));
+      if (priority < bestPriority || (priority === bestPriority && better)) {
         bestPriority = priority;
         bestPressure = pressure;
         bestReset = weeklyReset;
@@ -4022,6 +6778,44 @@ export class AccountManager {
   }
 
   /**
+   * The lowest reading each unified window has across the accounts that could
+   * serve this request right now, or null when `account` is the only one left.
+   *
+   * Read by server.js under `poolQuotaHeaders` to tell Claude Code the pool's
+   * headroom instead of the serving account's. Null is the signal that
+   * rotation cannot help any more, so the account's own readings stand. Each
+   * window pairs a reading with that same account's reset, and a window no
+   * candidate has read (or whose reset has passed) is left out.
+   *
+   * @param {Record<string, any>} account  the account that served the response
+   * @param {*} [model]
+   * @param {*} [advisorModel]
+   * @param {string} [provider]
+   * @returns {Record<'5h'|'7d'|'7d_oi', { utilization: number, resetAt: number }>|null}
+   */
+  poolQuotaReadings(account, model = null, advisorModel = null, provider = DEFAULT_PROVIDER) {
+    const foreign = this._excludeOtherProviders(null, provider);
+    const candidates = this.accounts.filter(a => !foreign?.has(a.index) && this._isAvailable(a, model, advisorModel));
+    if (!candidates.some(a => a !== account)) return null;
+    const now = Date.now();
+    /** @type {Record<string, { utilization: number, resetAt: number }>} */
+    const out = {};
+    for (const [name, field, resetField] of /** @type {const} */ ([
+      ['5h', 'unified5h', 'unified5hReset'],
+      ['7d', 'unified7d', 'unified7dReset'],
+      ['7d_oi', 'unified7dFable', 'unified7dFableReset'],
+    ])) {
+      for (const a of candidates) {
+        const utilization = a.quota[field];
+        const resetAt = a.quota[resetField];
+        if (utilization == null || resetAt == null || resetAt <= now) continue;
+        if (!out[name] || utilization < out[name].utilization) out[name] = { utilization, resetAt };
+      }
+    }
+    return out;
+  }
+
+  /**
    * Select the active account up front (e.g. on daemon launch, once persisted
    * quota has been restored) so we start on the highest-priority / soonest-
    * resetting account instead of blindly on index 0. Mirrors rotation order.
@@ -4029,7 +6823,16 @@ export class AccountManager {
    * available (the server still starts; requests 429 until a window resets).
    */
   selectActiveAccount() {
-    this.refreshExpiredQuotas(); // drop any restored windows that already expired
+    // Drop any restored windows that already expired. The shared cursor has
+    // not been placed yet (it is the constructor's index 0, which no traffic
+    // rests on), so the session-reset switch takes no account as another
+    // provider's incumbent for it (see _switchOnSessionReset).
+    this._startingUp = true;
+    try {
+      this.refreshExpiredQuotas();
+    } finally {
+      this._startingUp = false;
+    }
     const best = this._pickBestAvailable();
     if (!best) return this.accounts[this.currentIndex] || null;
     this._setCurrent(best);
@@ -4084,14 +6887,31 @@ export class AccountManager {
       // here would send a live request on an account that must not be used and,
       // below, silently clear its throttle/error state. (Mirrors _isAvailable.)
       if (account.disabled || account.status === 'error') continue;
+      // Nor a cordoned one: this fallback places a new request.
+      if (account.cordoned) continue;
       // Nor one sitting out a 401: an old quota window that has since rolled
       // would otherwise name it the soonest to reset and send it the request.
       if (this._credentialHeld(account)) continue;
+      if (this.isBillingRejected(account.index)) continue;
+      // Nor one sitting out an entitlement or routing cooldown, which the probe
+      // skips too (_isProbeable). unavailableReason reports either before the
+      // lines that clear a lapsed 429 hold, so a hold that has ended stays on
+      // the account and reads here as the soonest reset: the request would go
+      // to an account upstream refused minutes ago, or whose proxy could not be
+      // reached seconds ago - and clear its hold on the way.
+      if (this._entitlementDenied(account) || this._routingDown(account)) continue;
       // A routed/owned model must not fall back to an ineligible account —
       // neither the executor's nor an advisor's.
       if (model && !this._routeAllows(account, model)) continue;
-      if (advisorModel && !this._routeAllows(account, advisorModel)) continue;
-      const resetTime = account.rateLimitedUntil
+      if (account.localAI && !this._localAIClaims(account, model)) continue;
+      if (this._advisorOn(account, advisorModel) && !this._routeAllows(account, advisorModel)) continue;
+      // Nor one at its cap (or over its spend cap): a lapsed throttle would
+      // otherwise read as the soonest reset and hand a capped account the
+      // request, clearing its throttle on the way. The probe skips these too.
+      if (this.capBars(account, model, advisorModel)) continue;
+      // An active account is under no hold: a deadline left on one is a
+      // leftover, and its passing is no reset of anything.
+      const resetTime = (account.status !== 'active' ? account.rateLimitedUntil : null)
         || account.quota.unified5hReset
         || account.quota.unified7dReset
         || (account.quota.resetsAt ? new Date(account.quota.resetsAt).getTime() : null);
@@ -4105,7 +6925,7 @@ export class AccountManager {
     if (soonestAccount && soonestTime <= Date.now()) {
       soonestAccount.status = 'active';
       soonestAccount.rateLimitedUntil = null;
-      this._setCurrent(soonestAccount);
+      if (!this._currentBarredOnlyFor(model, advisorModel, exclude)) this._setCurrent(soonestAccount);
       this._beginRamp(soonestAccount);
       console.log(`[TeamClaude] Account "${soonestAccount.name}" reset, switching to it`);
       return soonestAccount;
@@ -4132,7 +6952,7 @@ export class AccountManager {
     // Header-derived strings are rendered into status and logs, so they are
     // stripped and bounded here rather than trusted from a third-party upstream.
     const plan = parseCodexPlanType(headers);
-    if (plan) account.quota.planType = safeLine(plan, 64);
+    if (plan) this._setPlanType(account, plan);
 
     // Which limit metered this model. The response names it and nothing else
     // does: the buckets say what each limit has left, not which models draw on
@@ -4159,16 +6979,12 @@ export class AccountManager {
     if (parsed.unified5hReset != null) account.quota.unified5hReset = parsed.unified5hReset;
     if (parsed.unified7dReset != null) account.quota.unified7dReset = parsed.unified7dReset;
 
-    // Whether this subscription meters a session window at all, kept apart from
-    // the reading itself: `unified5h` is nulled the moment its window expires
-    // (_clearExpiredQuotas), so a TUI row keyed on the reading alone would swing
-    // between Ses/Wk and one wide weekly bar every five hours. Only a response
-    // that stated a window says anything — the catalog fetch carries none — and
-    // a weekly window with no 5-hour one beside it is how a subscription that
-    // meters no session window reads (see codex-quota.js). The usage probe
-    // records the same fact in applyCodexUsageData.
-    if (parsed.unified5h != null) account.quota.sessionWindowStated = true;
-    else if (parsed.unified7d != null) account.quota.sessionWindowStated = false;
+    // Whether this subscription meters a session window at all. Only a
+    // response that stated a window says anything — the catalog fetch carries
+    // none — and a weekly window with no 5-hour one beside it is how a
+    // subscription that meters no session window reads (see codex-quota.js).
+    // The usage probe records the same fact in applyCodexUsageData.
+    noteSessionWindow(account.quota, { session: parsed.unified5h != null, weekly: parsed.unified7d != null });
 
     // A model-scoped weekly bucket is the counterpart of Anthropic's `7d_oi`
     // Fable bucket: it rides only on responses for that model, so stamp when
@@ -4210,13 +7026,16 @@ export class AccountManager {
     account.usage.totalRequests++;
     account.usage.lastUsed = new Date().toISOString();
 
-    if (this._isNearQuota(account)) {
-      const pct = account.quota.unified7d != null ? Math.round(account.quota.unified7d * 100) : null;
-      console.log(`[TeamClaude] "${safeLine(account.name, 64)}" near weekly quota${pct == null ? '' : ` (${pct}%)`}`);
+    const nearBucket = this._nearQuotaBucket(account);
+    if (nearBucket) {
+      const pct = this._bucketPct(account, nearBucket);
+      console.log(`[TeamClaude] "${safeLine(account.name, 64)}" near ${nearBucket} quota${pct == null ? '' : ` (${pct}%)`}`);
     }
   }
 
-  updateQuota(accountIndex, headers, model = null) {
+  // `httpStatus` is the upstream response's status where the caller has one;
+  // only the session-window inference reads it (see noteSessionWindow below).
+  updateQuota(accountIndex, headers, model = null, httpStatus = null) {
     const account = this.accounts[accountIndex];
     if (!account) return;
 
@@ -4256,6 +7075,32 @@ export class AccountManager {
       account.quota.unified7d = u7d;
       account.quota.unified7dSeenAt = Date.now();
       observed.add('unified7d');
+    }
+    // Kept apart from the reading, which is nulled at every weekly reset (see
+    // noteSessionWindow). A 5-hour window with no 7-day one is a Team seat.
+    if (!isNaN(u7d)) account.quota.weeklyWindowStated = true;
+    else if (!isNaN(u5h)) account.quota.weeklyWindowStated = false;
+    // And the mirror: a 7-day window with no 5-hour one is how an Ultra plan
+    // would read once Anthropic has lifted its 5-hour limit (announced
+    // 2026-10-30, rolling out per account, so one pool holds both shapes; the
+    // header set after the change has not been captured). Only a response that
+    // names the 5-hour window in no header at all counts as saying so: a
+    // status or a reset without its utilization is a partial set, not an
+    // absence. And only on an Anthropic subscription: a third-party backend
+    // answering in these header names says nothing about an Anthropic plan.
+    // Nor does a refusal: a weekly-rejection 429 on a metered account can
+    // carry the 7d headers alone, and taking that as "no 5-hour window" would
+    // drop the Session row and keep-warm, persisted, until the next response
+    // with 5h headers, which on a weekly-exhausted account is days away. So
+    // only a response that was served (status < 400, where the caller knows
+    // it), that names the weekly window but no 5-hour one, and whose overall,
+    // weekly and Fable statuses are none of them rejected may say the window
+    // is gone. A 5-hour reading on any response still says it is there.
+    if (account.type === 'oauth' && !account.upstream) {
+      const namesSession = Object.keys(headers).some(k => k.startsWith('anthropic-ratelimit-unified-5h-'));
+      const refused = (typeof httpStatus === 'number' && httpStatus >= 400)
+        || ['status', '7d-status', '7d_oi-status'].some(k => headers[`anthropic-ratelimit-unified-${k}`] === 'rejected');
+      noteSessionWindow(account.quota, { session: !isNaN(u5h), weekly: !isNaN(u7d) && !namesSession && !refused });
     }
 
     // A reset that does not parse is treated as absent, never stored: parseInt
@@ -4320,15 +7165,31 @@ export class AccountManager {
     const requestsRemaining = parseInt(headers['anthropic-ratelimit-requests-remaining'], 10);
     const requestsReset = headers['anthropic-ratelimit-requests-reset'];
 
-    if (!isNaN(tokensLimit)) account.quota.tokensLimit = tokensLimit;
-    if (!isNaN(tokensRemaining)) account.quota.tokensRemaining = tokensRemaining;
-    if (!isNaN(requestsLimit)) account.quota.requestsLimit = requestsLimit;
-    if (!isNaN(requestsRemaining)) account.quota.requestsRemaining = requestsRemaining;
+    // A limit header that is not a positive number (isPositiveLimit), one that
+    // does not parse included, makes the response no reading for that
+    // dimension: neither the limit, nor the remaining, nor the reset sent with
+    // it is stored, so the pair already held stays whole and its own reset
+    // does not move the clock. Read against the limit already held, the new
+    // remaining could lift a cap that had tripped: 900 of 1,000 used, then
+    // "limit 0, remaining 950", read as 5%; and its reset could end the pair
+    // early (a time already past) or keep it, persisted, until the year 9999.
+    // `resetsAt` is shared, so a valid reading of the other dimension in the
+    // same response still sets it, as a response without this dimension's
+    // headers always could. A response with no limit header updates its
+    // remaining and reset as before.
+    const tokensRead = headers['anthropic-ratelimit-tokens-limit'] == null || isPositiveLimit(tokensLimit);
+    const requestsRead = headers['anthropic-ratelimit-requests-limit'] == null || isPositiveLimit(requestsLimit);
+    if (isPositiveLimit(tokensLimit)) account.quota.tokensLimit = tokensLimit;
+    if (tokensRead && !isNaN(tokensRemaining)) account.quota.tokensRemaining = tokensRemaining;
+    if (isPositiveLimit(requestsLimit)) account.quota.requestsLimit = requestsLimit;
+    if (requestsRead && !isNaN(requestsRemaining)) account.quota.requestsRemaining = requestsRemaining;
 
     // Kept as the RFC 3339 string upstream sent (status renders it), but only
     // one that parses: _clearExpiredQuotas compares `new Date(resetsAt)`, and an
     // unparseable value would never compare true and never clear.
-    const resetsAt = resetTimestamp(tokensReset) ?? resetTimestamp(requestsReset);
+    // A refused dimension's reset is skipped too (see tokensRead above).
+    const resetsAt = (tokensRead ? resetTimestamp(tokensReset) : null)
+      ?? (requestsRead ? resetTimestamp(requestsReset) : null);
     if (resetsAt != null) account.quota.resetsAt = resetsAt;
 
     this._observeBurnRate(account, observed);
@@ -4338,13 +7199,10 @@ export class AccountManager {
     account.usage.lastUsed = new Date().toISOString();
 
     // Log when approaching quota
-    if (this._isNearQuota(account)) {
-      const pct = account.quota.unified7d != null
-        ? (account.quota.unified7d * 100).toFixed(1)
-        : account.quota.tokensLimit
-          ? ((1 - account.quota.tokensRemaining / account.quota.tokensLimit) * 100).toFixed(1)
-          : '?';
-      console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" at ${pct}% usage — will switch on next request`);
+    const nearBucket = this._nearQuotaBucket(account, model);
+    if (nearBucket) {
+      const pct = this._bucketPct(account, nearBucket, model);
+      console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" at ${pct == null ? '?' : pct}% ${nearBucket} usage — will switch on next request`);
     }
   }
 
@@ -4573,6 +7431,9 @@ export class AccountManager {
         || (account.usage.byBucket[bucket] = { cacheReadTokens: 0, cacheCreationTokens: 0 });
       per.cacheReadTokens += read;
       per.cacheCreationTokens += creation;
+      // The local credit estimate, when the account has a credit setting: the
+      // same one record per message, so a streamed reply is priced once.
+      if (account.creditConfig) recordCreditUsage(account, model, usage);
     }
     // A request with no session id (or one the tracker has forgotten) is still a
     // real spend by the account, so the two scopes are recorded independently.
@@ -4598,7 +7459,22 @@ export class AccountManager {
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" re-enabled — clearing error state`);
     }
     // The same explicit "try this again" for an API key sitting out a 401.
-    if (!disabled) this.clearCredentialRejected(accountIndex);
+    if (!disabled) {
+      this.clearCredentialRejected(accountIndex);
+      this.clearBillingRejected(accountIndex);
+    }
+  }
+
+  /**
+   * Cordon an account or put it back. A cordoned account takes no new
+   * conversation, while one already on it keeps being served there; an
+   * uncordon asks for nothing to be retried, unlike an enable.
+   * @param {number} accountIndex @param {boolean} cordoned
+   */
+  setCordoned(accountIndex, cordoned) {
+    const account = this.accounts[accountIndex];
+    if (!account) return;
+    account.cordoned = !!cordoned;
   }
 
   /**
@@ -4630,6 +7506,24 @@ export class AccountManager {
       }
       if (usage.sevenDay.resetAt != null) q.unified7dReset = usage.sevenDay.resetAt;
     }
+    // The same facts the header path records, from the whole payload at once.
+    if (usage.sevenDay?.utilization != null) q.weeklyWindowStated = true;
+    else if (usage.fiveHour?.utilization != null) q.weeklyWindowStated = false;
+    // Keyed on the utilization, not on the bucket being there: `five_hour`
+    // with a null utilization normalizes to a bucket object that holds no
+    // reading. A weekly reading beside no 5-hour one is how an Ultra plan
+    // would read once its 5-hour limit is lifted (not yet captured live);
+    // today an idle metered account reads 0% with no reset, which is a
+    // reading. Only a payload that states the weekly window may say the
+    // session one is gone, so an error-shaped body proves nothing. Nor does
+    // one that still names the window without a reading: a `five_hour` reset,
+    // or a `session` entry in the `limits` list, is a partial reading, as a
+    // 5-hour reset header without its utilization is on the header path, and
+    // clearing on it could return a spent account to rotation.
+    // Applied after the family buckets below, so whether a weekly reading
+    // still explains a stored rejection is judged on this payload's readings,
+    // not on the ones it is about to replace.
+    const namesSession = usage.fiveHour?.resetAt != null || usage.sessionListed === true;
 
     // The family buckets carry a "last confirmed" stamp (see _clearExpiredQuotas).
     // A probe is upstream evidence just like a response header, so it refreshes
@@ -4673,12 +7567,30 @@ export class AccountManager {
     // than merged: a bucket that has dropped out of the payload no longer
     // applies, and keeping a remembered copy would gate on a limit that upstream
     // has stopped reporting.
-    if (usage.scopedWeekly) {
+    // A payload that did not enumerate the caps (a skip_spend reset-status
+    // read without `limits`) proves nothing about them, as for the families
+    // above, and leaves the map alone.
+    if (usage.scopedWeekly && (usage.scopedWeeklyListed !== false || Object.keys(usage.scopedWeekly).length > 0)) {
       q.scopedWeekly = { ...usage.scopedWeekly };
       for (const [family, bucket] of Object.entries(usage.scopedWeekly)) {
         if (bucket?.utilization != null) observed.add(`scoped:${family}`);
       }
     }
+    // A cleared reading that was holding the account out of rotation returns
+    // it just as its expiry would, so it raises the same session-reset event
+    // the expiry sweep raises when such a reading runs out at its reset (see
+    // _clearExpiredQuotas). Without it, a probe landing before that reset
+    // would bring the account back with no switch rule to move traffic there.
+    const sessionGating = this._sessionReadingGates(account);
+    noteSessionWindow(q, {
+      session: usage.fiveHour?.utilization != null,
+      weekly: usage.sevenDay?.utilization != null && !namesSession,
+      clear: true,
+      rejectionExplained: this._weeklyExplainsRejection(account),
+    });
+    // Typed loosely as at the sweep's own write: the field is set on the
+    // account object at runtime, not declared on its shape.
+    if (sessionGating && q.unified5h == null) /** @type {any} */ (account).sessionResetPending = true;
     // A probe provides fresh utilization points without spending quota itself.
     // Feed only the windows actually present in this payload.
     this._observeBurnRate(account, observed);
@@ -4736,20 +7648,11 @@ export class AccountManager {
       // A read-only reading, so it can close an idle interval (#475).
       if (q.unified7d != null) this._observeOutsideSpend(account, ['unified7d']);
     }
-    // Same sticky fact the header path records; see _updateCodexQuota.
-    if (usage.fiveHour) q.sessionWindowStated = true;
-    else if (usage.sevenDay) {
-      q.sessionWindowStated = false;
-      // The probe reads every limit at once, so its word that a plan has no
-      // session window is what clears a reading left from before a plan
-      // change, which would otherwise keep gating selection until its reset.
-      // The header path does not clear: one response's headers are weaker
-      // evidence of absence than the whole usage payload.
-      q.unified5h = null;
-      q.unified5hReset = null;
-      q.unified5hSeenAt = null;
-    }
-    if (usage.planType) q.planType = safeLine(usage.planType, 64);
+    // Same sticky fact the header path records, and a probe's word that there
+    // is no session window clears a reading left from before a plan change
+    // (see noteSessionWindow).
+    noteSessionWindow(q, { session: !!usage.fiveHour, weekly: !!usage.sevenDay, clear: true });
+    if (usage.planType) this._setPlanType(account, usage.planType);
     // Stamped, because nothing else refreshes it: a payload that mentions no
     // credits leaves the last reading alone rather than blanking it, so the
     // age is the only thing that says how much the number is worth.
@@ -4770,13 +7673,54 @@ export class AccountManager {
     }
   }
 
-  /** Apply subscription metadata learned from the OAuth profile endpoint. */
+  // Apply subscription metadata from the OAuth profile. A lapsed Max or Pro plan
+  // is only reported (`subscriptionLost`): upstream's answers decide whether the
+  // account still serves.
   applyProfileData(accountIndex, profile) {
     const account = this.accounts[accountIndex];
     if (!account || !profile || profile.error) return;
-    for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
-      if (profile[field] != null) account[field] = profile[field];
+    const plan = planOf(account);
+    const tier = account.rateLimitTier;
+    this.updatePlanMetadata(account, profile);
+    const name = safeLine(account.name, 64);
+    const now = planOf(account);
+    if (plan && profile.hasClaudeMax === false && profile.hasClaudePro === false) {
+      // A reload puts back the plan the config row was signed in with, so the
+      // same loss can be read again: keep when it was first seen.
+      if (account.subscriptionLost) return;
+      account.subscriptionLost = { plan, since: Date.now() };
+      console.log(`[TeamClaude] Account "${name}": its OAuth profile no longer shows the Claude ${plan} plan — renew the plan or disable the account`);
+    } else if (account.subscriptionLost && (profile.hasClaudeMax === true || profile.hasClaudePro === true)) {
+      account.subscriptionLost = null;
+      this.clearFamilyRefusalsForPlanChange(account);
+      console.log(`[TeamClaude] Account "${name}": its OAuth profile shows the Claude ${now} plan again`);
+    } else if (plan && now && (plan !== now || (tier && account.rateLimitTier !== tier))) {
+      const label = (/** @type {string} */ p, /** @type {string|null} */ t) => `Claude ${p}${t ? ` (${safeLine(t, 64)})` : ''}`;
+      console.log(`[TeamClaude] Account "${name}": plan changed from ${label(plan, tier)} to ${label(now, account.rateLimitTier)}`);
     }
+  }
+
+  /** Apply confirmed plan metadata from either an OAuth profile or a config reload.
+   * @param {Record<string, any>} account @param {Record<string, any>} metadata */
+  updatePlanMetadata(account, metadata) {
+    const plan = planOf(account);
+    let tierChanged = false;
+    for (const field of ['organizationType', 'rateLimitTier', 'seatTier']) {
+      if (metadata[field] == null) continue;
+      tierChanged ||= account[field] !== metadata[field];
+      account[field] = metadata[field];
+    }
+    for (const field of ['hasClaudeMax', 'hasClaudePro']) {
+      if (metadata[field] != null) account[field] = metadata[field];
+    }
+    if (tierChanged || plan !== planOf(account)) this.clearFamilyRefusalsForPlanChange(account);
+  }
+
+  /** @param {Record<string, any>} account */
+  clearFamilyRefusalsForPlanChange(account) {
+    if (!Object.keys(account.familyRefusals).length) return;
+    account.familyRefusals = Object.create(null);
+    console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}": cleared usage-credit holds from its previous plan`);
   }
 
   /**
@@ -4799,6 +7743,9 @@ export class AccountManager {
     // Same guard as pauseAccount: a NaN hold would throttle the account with a
     // rateLimitedUntil that never compares as expired.
     if (!Number.isFinite(retryAfterSeconds) || retryAfterSeconds <= 0) return;
+    // A 429 from a request already in flight must not turn an account in error
+    // into a hold that lapses on its own.
+    if (account.status === 'error') return;
     account.status = 'throttled';
     account.rateLimitedUntil = Date.now() + (retryAfterSeconds * 1000);
     // Marks when the hold was (re-)armed: a revalidation probe is allowed only
@@ -4820,6 +7767,35 @@ export class AccountManager {
     account.rateLimitedUntil = null;
     account.throttledAt = null;
     console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" revalidated — rate limit no longer applies, back in rotation`);
+  }
+
+  /**
+   * Whether a weekly reading still on the account is at its switch threshold,
+   * and so could be what a stored `rejected` verdict is about: the shared
+   * weekly, or a family bucket (a family-cap 429 that named no shared status
+   * stores `rejected` too). Read when a probe clears a session reading on a
+   * plan with no session window (see noteSessionWindow).
+   * @param {any} account
+   */
+  _weeklyExplainsRejection(account) {
+    const q = account.quota;
+    return ['unified7d', 'unified7dSonnet', 'unified7dFable']
+      .some(key => q[key] != null && q[key] >= this.thresholdFor(key, account));
+  }
+
+  /**
+   * Whether the account's 5-hour reading is what holds it out of rotation: at
+   * its switch threshold, or at its `maxUsage` cap (a bare 0 is a cap of 0, as
+   * in capExceeded). Shared by the
+   * two paths that remove such a reading on a plan with no session window.
+   * @param {any} account
+   */
+  _sessionReadingGates(account) {
+    const u = account.quota.unified5h;
+    if (u == null) return false;
+    if (u >= this.thresholdFor('unified5h', account)) return true;
+    const cap = this.capFor('unified5h', account);
+    return cap != null && u >= cap;
   }
 
   /**
@@ -4870,11 +7846,21 @@ export class AccountManager {
     // rotating to another account.
     if (account._deadRefreshToken && account._deadRefreshToken === account.refreshToken) {
       if (account.status !== 'error') {
-        this._needsLogin(account, 'refresh_rejected', 'its refresh token was already rejected');
+        // A hold keeps its own reason: the guard is armed by the same refusal that set it.
+        if (account.errorReason?.code === 'account_on_hold') account.status = 'error';
+        else this._needsLogin(account, 'refresh_rejected', 'its refresh token was already rejected');
         console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" still holds a rejected refresh token — run: teamclaude login`);
       }
       return;
     }
+
+    // The token endpoint answered 429: leave it alone until it said to come back
+    // (or REFRESH_429_HOLD_MS when it did not say), forced or not. Without this a
+    // request with an expired token asks once, its 401 forces another, and its
+    // retry a third — every one of them refused, each one making it worse.
+    // A kept 400/401/403 holds the token it was sent with in the same way, and
+    // no other (see refreshHeldUntil).
+    if (Date.now() < refreshHeldUntil(account)) return;
 
     if (!force && !isTokenExpiringSoon(account.expiresAt)) return;
 
@@ -4905,6 +7891,7 @@ export class AccountManager {
       // imported one dead on invalid_grant (locking the account out until a
       // re-login), or overwriting it with a result minted from the old family.
       const sent = account.refreshToken;
+      const heldExpiry = account.refreshTokenExpiresAt;
       try {
         // Each provider mints tokens at its own endpoint with its own client
         // id, so the grant is dispatched by provider. Both return the same
@@ -4926,36 +7913,95 @@ export class AccountManager {
             ? this._codexRefreshFn(sent, undefined, account.routing || null, opts)
             : this._refreshFn(sent, undefined, account.routing || null, opts));
           minted = true;
-          return tokens;
+          // A rotation of the token held: its date is the earlier of the one
+          // held and the one this response stated, never a later one.
+          return withFamilyExpiry({ refreshTokenExpiresAt: heldExpiry }, tokens);
         };
         const newTokens = await this._refreshCoordinator(account, refresh, { force });
         if (newTokens == null) return;
+        // A removal (the TUI, remove_account, a reload, a tombstone) can land while
+        // the grant is in flight and renumber the fleet, so `accountIndex` may now
+        // name a different account: persisting against it would write these
+        // tokens into that account's config row. Everything below goes by the
+        // refreshed account's CURRENT index; one no longer in the fleet has no
+        // row to persist to (removeAccount leaves it at index -1).
+        if (this.accounts[account.index] !== account) {
+          console.log(`[TeamClaude] Discarding refresh result for account "${safeLine(account.name, 64)}" — it was removed while the refresh was in flight`);
+          return;
+        }
         if (account.refreshToken !== sent) {
           console.log(`[TeamClaude] Discarding refresh result for account "${safeLine(account.name, 64)}" — its tokens were replaced while the refresh was in flight`);
           return;
         }
+        // Before the token changes: a token the coordinator took from the
+        // store is not a rotation of ours, and brings its own date or none.
+        const refreshTokenExpiresAt = expiryAfterReplacement(account, newTokens);
         account.credential = newTokens.accessToken;
         account.refreshToken = newTokens.refreshToken;
         account.expiresAt = newTokens.expiresAt;
+        account.refreshTokenExpiresAt = refreshTokenExpiresAt;
         account._lastRefreshAt = Date.now();
         account._deadRefreshToken = null; // this token works; clear any stale guard
+        account._refreshHeldUntil = null;
+        account._refreshHeldToken = null;
+        account._lastRefreshFailure = null;
         // Set before the listener runs: it is what lets the sync store them.
         account._minted = minted;
         console.log(`[TeamClaude] Token refreshed for account "${safeLine(account.name, 64)}"`);
-        this._onTokenRefresh?.(accountIndex, newTokens);
+        // The listeners persist what they are handed, so they are handed the
+        // date the account now holds (no key: none, and none is saved).
+        this._onTokenRefresh?.(account.index, setRefreshTokenExpiry({ ...newTokens }, refreshTokenExpiresAt));
       } catch (/** @type {any} */ err) {
         console.error(`[TeamClaude] Token refresh failed for "${safeLine(account.name, 64)}": ${err.message}`);
+        // Why, until a refresh succeeds: what the client is told when this
+        // account then fails its request (the coordinator's reason, a 429).
+        // Only while the account still holds the refresh token that was sent,
+        // or when the failure leaves a hold that governs tokens that arrived
+        // meanwhile too: a 429 (the hold on renewals below) or a routing
+        // failure (markRoutingFailed, out of rotation). Any other failure of
+        // the old token is not theirs, and their clients would be told the old
+        // token's reason: the request in flight among them, which is answered
+        // from this when the tokens that arrived have expired too.
+        if (account.refreshToken === sent || err?.status === 429 || isRoutingFailure(err)) {
+          account._lastRefreshFailure = { at: Date.now(), reason: safeLine(String(err?.message || err), 300), status: err?.status };
+        }
         // The refresh never reached the token endpoint: the account's own
         // routing proxy is down. The forward that follows would fail the same
         // way, so hold the account out of rotation now rather than after it.
-        if (isRoutingFailure(err)) this.markRoutingFailed(accountIndex);
+        if (isRoutingFailure(err)) this.markRoutingFailed(account.index);
         // Reserve 'error' (which drops the account from rotation until re-login)
         // for a GENUINE auth rejection: the refresh token itself is no longer
         // valid — revoked, or invalidated by an account/plan migration. A
         // transient failure (network, 5xx, timeout) must NOT sideline a healthy
         // account: keep its current token and retry on the next request. This is
         // what kept accounts wrongly "errored" after a momentary refresh blip.
-        const isAuthRejection = err.status === 400 || err.status === 401 || err.status === 403;
+        // Nor must a 400/401/403 that is not the token endpoint refusing the
+        // token itself, such as a firewall's page (see isRefreshRejection).
+        if (err.status === 429) {
+          const holdMs = Number.isFinite(err.retryAfterMs) ? err.retryAfterMs : REFRESH_429_HOLD_MS;
+          const until = Date.now() + holdMs;
+          account._refreshHeldUntil = until;
+          // Every token's, whatever an earlier kept 4xx held.
+          account._refreshHeldToken = null;
+          console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": the token endpoint asked to wait (429); no refresh before ${new Date(until).toISOString()}`);
+        }
+        const isAuthRejection = isRefreshRejection(err);
+        // A 400/401/403 that keeps the token (a firewall's page, not the token
+        // endpoint's refusal) used to end in 'error', so it was asked once. Kept,
+        // it would be asked again by every request and every probe that selects
+        // the account, each one re-sending the refresh token to whatever is
+        // answering. Give it the same short hold as a 429 with no Retry-After,
+        // but for the token that was SENT alone, keyed as the dead-token guard
+        // below is: a different one, installed while this call was out or during
+        // the hold (a sign-in, an import, a token another install renewed that
+        // a sync pass took), is tried at once, and held in its turn if it is
+        // kept too: an account has one kept hold at a time, so that one
+        // replaces this one.
+        if (!isAuthRejection && (err.status === 400 || err.status === 401 || err.status === 403)) {
+          account._refreshHeldUntil = Date.now() + REFRESH_429_HOLD_MS;
+          account._refreshHeldToken = sent;
+          console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": the refresh was refused (${err.status}) without naming the token, which is not taken for dead; not sending it again for ${REFRESH_429_HOLD_MS / 1000}s`);
+        }
         if (isAuthRejection) {
           // Remember WHICH token was rejected so we stop re-sending it (see the
           // dead-token guard above). A transient failure deliberately does not
@@ -4967,8 +8013,19 @@ export class AccountManager {
             console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" received new tokens while its old refresh token was being rejected — keeping the new ones`);
             return;
           }
-          this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status})`);
-          console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
+          if (err.appealUrl) {
+            const { detail } = this._needsLogin(account, 'account_on_hold', `Your account is on hold and can't use Claude Code. View details or appeal: ${err.appealUrl}`, err.appealUrl);
+            console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": ${detail}`);
+          } else {
+            // The endpoint's own reason tells an expired token (idle too long)
+            // from a revoked or rotated one (a login elsewhere), which need
+            // different follow-ups (#629). Bounded by oauthErrorSummary.
+            const why = typeof err.oauthError === 'string' ? ` ${safeLine(err.oauthError, 140)}` : '';
+            this._needsLogin(account, 'refresh_rejected', `upstream rejected its refresh token (${err.status}${why})`);
+            console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
+          }
+          // Unlike markRefused, a hold found on refresh is reported to credential
+          // sync: the refresh token itself was refused, as for a dead one.
           this._onAccountError?.(account);
         }
       } finally {
@@ -5053,41 +8110,98 @@ export class AccountManager {
    * `status --json`, a remote client) saw a bare `error` and could not tell a
    * dead refresh token from a 401 on a refresh-less token, nor say when.
    * @param {Record<string, any>} account
-   * @param {'refresh_rejected'|'credential_rejected'} code
+   * @param {string} code  'refresh_rejected', 'credential_rejected', or an
+   *   ACCOUNT_REFUSAL_CODES value (see markRefused)
    * @param {string} detail  one clause, no credential in it
+   * @param {string|null} [link]  where upstream says to resolve it
    */
-  _needsLogin(account, code, detail) {
+  _needsLogin(account, code, detail, link = null) {
+    // A dead token on a refused account changes nothing the owner must do.
+    if (isRefused(account)) return account.errorReason;
     account.status = 'error';
     account.errorReason = {
       code,
       detail,
       since: Date.now(),
-      remedy: providerOf(account) === 'codex' ? 'teamclaude login --codex' : 'teamclaude login',
+      remedy: loginCommandFor(account),
+      link,
     };
     return account.errorReason;
   }
 
   /**
-   * Update a specific account's OAuth tokens (e.g. after intercepting a token refresh).
-   * @param {number} accountIndex
-   * @param {{ accessToken?: string, refreshToken?: string, expiresAt?: number }} tokens
+   * Take an account out of rotation over a refusal upstream gave about the
+   * account itself (see account-refusal.js). Nothing here can repair it: once
+   * the owner has resolved it upstream, a re-login brings the account back.
+   * Takes the account the answer came for, not its index: a removal while the
+   * request was out renumbers the rest.
+   * @param {Record<string, any>} account
+   * @param {{ code: string, message: string, link: string|null }} refusal
    */
-  updateAccountTokens(accountIndex, { accessToken, refreshToken, expiresAt }) {
+  markRefused(account, { code, message, link }) {
+    // It replaces a dead-token error: a re-login alone won't fix it.
+    if (this.accounts[account.index] !== account || isRefused(account)) return;
+    const { remedy } = this._needsLogin(account, code, message, link);
+    console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" taken out of rotation: upstream refused it (${code}): ${safeLine(message, 300)} — once resolved, run: ${remedy}`);
+  }
+
+  /**
+   * Update a specific account's OAuth tokens with ones from elsewhere: a
+   * reload that found them changed on disk (which is how a `teamclaude login`
+   * or `import` reaches the running proxy), or a token taken from callback.net.
+   * Of the token fields it writes only those it is given: one left out keeps
+   * the account's own, except the expiry, which goes with the access token.
+   * @param {number} accountIndex
+   * A different refresh token replaces the date its predecessor's expiry was
+   * known by — with the one given, or with none (expiryAfterReplacement).
+   * @param {{ accessToken?: string, refreshToken?: string, expiresAt?: number, refreshTokenExpiresAt?: number|null }} tokens
+   */
+  updateAccountTokens(accountIndex, { accessToken, refreshToken, expiresAt, refreshTokenExpiresAt }) {
     const account = this.accounts[accountIndex];
     if (!account || account.type !== 'oauth') return;
 
-    account.credential = accessToken;
+    // A long-lived account holds no refresh token, whatever arrives with the
+    // access token, and so no date for one either.
+    if (account.longLived) { refreshToken = undefined; account.refreshTokenExpiresAt = null; }
+    else account.refreshTokenExpiresAt = expiryAfterReplacement(account, { refreshToken, refreshTokenExpiresAt });
+    if (accessToken) account.credential = accessToken;
     if (refreshToken) account.refreshToken = refreshToken;
-    account.expiresAt = expiresAt;
+    // An expiry describes the access token it comes with: given an access
+    // token without one, the account has no known expiry, as a restart from
+    // the same entry would read it. Keeping the one it had could renew the
+    // token on another token's schedule, with whatever refresh token the
+    // account still holds.
+    if (accessToken || expiresAt) account.expiresAt = expiresAt;
     // Tokens from elsewhere (the store, a reload from disk) were not minted here.
     account._minted = false;
-    if (account.status === 'error') account.status = 'active';
+    // A failed renewal of the tokens these replace no longer explains anything.
+    account._lastRefreshFailure = null;
+    // Nor does a lapsed plan restored from the last run: a sign-in may be on a
+    // renewed one, and the next profile read reports the loss again if not.
+    account.subscriptionLost = null;
+    // Any error, a refusal (markRefused) included. This is where a sign-in
+    // reaches a running proxy, by a reload or from the store, and a renewal
+    // made elsewhere arrives the same way, with nothing to tell the two apart.
+    // A trade-off: each time new tokens bring back an account upstream still
+    // refuses, the first request sent to it is refused again and fails over
+    // (the account leaves rotation again), and until then status shows it
+    // active, without the refusal.
+    // The 429 hold the error replaced goes with it, as on re-enabling
+    // (setDisabled): nothing clears the hold of an account that is not
+    // `throttled`, and once lapsed it read as a quota reset in the
+    // all-unavailable revival (#760).
+    if (account.status === 'error') {
+      account.status = 'active';
+      account.rateLimitedUntil = null;
+    }
     console.log(`[TeamClaude] Updated tokens for account "${safeLine(account.name, 64)}"`);
-    this._onTokenRefresh?.(accountIndex, {
-      accessToken,
+    // What the account now holds, not what came in: the listener writes these
+    // onto the account's config row, and a field left out would blank it there.
+    this._onTokenRefresh?.(accountIndex, setRefreshTokenExpiry({
+      accessToken: account.credential,
       refreshToken: account.refreshToken,
       expiresAt: account.expiresAt,
-    });
+    }, account.refreshTokenExpiresAt));
   }
 
   /**
@@ -5106,8 +8220,16 @@ export class AccountManager {
     if (index < 0 || index >= this.accounts.length) return;
     const before = this.accounts[this.currentIndex] ?? null;
     const [removed] = this.accounts.splice(index, 1);
+    if (removed === this._manualAccount) this._manualAccount = null;
     this._onAccountRemoved?.(removed);
     this.accounts.forEach((a, i) => a.index = i);
+    // Work still holding the removed account (a request awaiting upstream, a
+    // token refresh, a sync pass) reaches the manager by `account.index`. Left
+    // at its old value, that index now names whichever account slid into the
+    // slot, and a 401, a quota reading or new tokens would land on it. At -1 it
+    // names no account, and every index-taking method already ignores one it
+    // cannot find.
+    removed.index = -1;
     if (this.currentIndex >= this.accounts.length) {
       this.currentIndex = Math.max(0, this.accounts.length - 1);
     } else if (this.currentIndex > index) {
@@ -5124,6 +8246,19 @@ export class AccountManager {
     for (const [name, idx] of [...this.routeCursors.entries()]) {
       if (idx === index) this.routeCursors.delete(name);
       else if (idx > index) this.routeCursors.set(name, idx - 1);
+    }
+    // And each provider's cursor. Left at its old number, one above the removed
+    // account names the account above it: the next walk of a provider that does
+    // not hold currentIndex re-seeds from there (see getActiveAccount), so its
+    // traffic moved accounts on a removal that had nothing to do with it, and
+    // status and the TUI named that account as its current one meanwhile. One on
+    // the removed account is dropped, as a route's is, rather than handed to
+    // whichever account slid into its slot: a provider without the shared slot
+    // then re-picks on merit, and one that holds it goes by currentIndex, which
+    // the neighbor rule above has placed.
+    for (const [provider, idx] of [...this.providerCursors.entries()]) {
+      if (idx === index) this.providerCursors.delete(provider);
+      else if (idx > index) this.providerCursors.set(provider, idx - 1);
     }
     // Session pins are positions in the same list and shift the same way, and so
     // are the rollover observations hanging off them and off the current account.
@@ -5144,7 +8279,7 @@ export class AccountManager {
       // away is the only one whose roll the removal settles, so what it was
       // holding for the others moves onto a fresh reading. That reading names no
       // account and has no windows, which is evidence about nobody, while every
-      // hold under it keeps its own stamp and gen.
+      // hold under it keeps its fleet and, on a preemption, its gen.
       const held = remapHeld(this._currentObs.unescaped, remap);
       this._currentObs = moved != null
         ? { ...this._currentObs, idx: moved, unescaped: held }
@@ -5178,6 +8313,9 @@ export class AccountManager {
         seatTier: a.seatTier,
         hasClaudeMax: a.hasClaudeMax,
         hasClaudePro: a.hasClaudePro,
+        subscriptionLost: a.subscriptionLost,
+        familyRefusals: Object.values(a.familyRefusals).map(({ family, model, reason, detail, since, count, until, armedAt }) =>
+          ({ family, model, reason, detail, since, count, until, armedAt })),
       };
       const adaptive = {
         burnRate: this.burnRateLearner.export(a.index),
@@ -5188,32 +8326,82 @@ export class AccountManager {
       // matching the account it was written for. Rows from an older version
       // therefore stop restoring Codex quota, which is re-learned from traffic.
       const outsideSpend = this.outsideSpend.export(a.index);
-      return { accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend };
+      // The local credit ledger (api-credit.js), only on an account with a
+      // credit setting: a fleet without one writes the file it always wrote.
+      const credit = exportCreditState(a);
+      const rejected = a.status === 'error' && a.errorReason && PERSISTED_ERROR_CODES.has(a.errorReason.code)
+        ? { ...a.errorReason, token: tokenFingerprint(a) } : null;
+      return { id: a.id, accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(credit ? { credit } : {}), ...(rejected ? { rejected } : {}) };
     });
   }
 
   /**
    * Restore quota learned in a previous run. Matches saved entries to accounts
-   * by identity. Stale windows are not special-cased here — _clearExpiredQuotas
-   * wipes any restored window whose reset time has already passed on first use.
+   * by entry id, else, for a row saved without one, by identity. Stale windows
+   * are not special-cased here — _clearExpiredQuotas wipes any restored window
+   * whose reset time has already passed on first use.
    */
   restoreQuotaState(saved) {
     if (!Array.isArray(saved)) return;
     for (const account of this.accounts) {
-      const match = saved.find(s => sameIdentity(s, account));
+      // The entry id first, as affinity restores, so a restored pin is read
+      // against the quota its own entry saved: a name changes with a relabel,
+      // and sameIdentity accepts a row with no organization for the same
+      // person's entry in another one.
+      // A row saved with an id restores onto no other entry: sameIdentity can
+      // match by name alone, and a new account can reuse a removed entry's name.
+      const match = saved.find(s => typeof s?.id === 'string' && s.id === account.id && !distinctAccounts(s, account))
+        ?? saved.find(s => !(typeof s?.id === 'string' && s.id) && sameIdentity(s, account));
       if (!match || !match.quota) continue;
       for (const f of PERSISTED_QUOTA_FIELDS) {
         if (match.quota[f] != null) account.quota[f] = match.quota[f];
       }
-      for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
+      // A state file written before updateQuota refused a limit that is not a
+      // positive number can still hold one, and restoring it would hand the
+      // NaN back to every reader. Such a pair was one refused reading, so it
+      // is dropped whole, as updateQuota now drops one; the shared resetsAt
+      // saved beside it is kept.
+      if (account.quota.tokensLimit != null && !isPositiveLimit(account.quota.tokensLimit)) {
+        account.quota.tokensLimit = null;
+        account.quota.tokensRemaining = null;
+      }
+      if (account.quota.requestsLimit != null && !isPositiveLimit(account.quota.requestsLimit)) {
+        account.quota.requestsLimit = null;
+        account.quota.requestsRemaining = null;
+      }
+      for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro', 'subscriptionLost']) {
         if (match.profile?.[field] != null) account[field] = match.profile[field];
       }
+      account.familyRefusals = restoreFamilyRefusals(match.profile?.familyRefusals);
       this.burnRateLearner.restore(account.index, match.adaptive?.burnRate);
       this.outsideSpend.restore(account.index, match.outsideSpend);
       this.concurrencyLearner.restore(account.index, match.adaptive?.concCap);
+      restoreCreditState(account, match.credit);
+      this._restoreRejection(account, match.rejected);
       // We already know this account's weekly window, so it isn't "probing".
       if (account.quota.unified7dReset != null) account.probing = false;
     }
+  }
+
+  /**
+   * Put an account back in 'error' over a token rejected in a previous run,
+   * if it still holds that token; a new login since then clears it.
+   * @param {Record<string, any>} account
+   * @param {unknown} saved
+   */
+  _restoreRejection(account, saved) {
+    const r = /** @type {Record<string, any>|null} */ (saved && typeof saved === 'object' ? saved : null);
+    if (!r || !PERSISTED_ERROR_CODES.has(r.code) || r.token !== tokenFingerprint(account)) return;
+    account.status = 'error';
+    account.errorReason = {
+      code: r.code,
+      detail: typeof r.detail === 'string' ? safeLine(r.detail, 300) : '',
+      since: Number.isFinite(r.since) ? r.since : Date.now(),
+      remedy: loginCommandFor(account),
+      link: null,
+    };
+    // As after the rejection itself: the dead refresh token is not sent again.
+    if (r.code === 'refresh_rejected' && account.refreshToken) account._deadRefreshToken = account.refreshToken;
   }
 
   /**
@@ -5272,22 +8460,45 @@ export class AccountManager {
       advisorEligibility: this.advisorEligibility,
       advisorNarrowing: this._advisorNarrowing ? { ...this._advisorNarrowing } : null,
       routes: this.getRoutes(),
-      sessions: { ...sessions, distribute: this.distributeSessions, mode: this.distributionMode, draining: this.drainingCount() },
+      // `scoring` is adaptiveDistribution.scoring as the router holds it, in
+      // every mode, so a reload's effect on it can be read here.
+      sessions: { ...sessions, distribute: this.distributeSessions, mode: this.distributionMode, scoring: this.scoring, draining: this.drainingCount() },
+      // Operator session pins, so a session held on one account is never a
+      // mystery. Session ids are shortened unless sessionDetail is on, as the
+      // rest of the session readout withholds them.
+      sessionPins: this.sessionPins.list({ detail: sessionDetail }),
       // Empty outside adaptive mode, so the renderer needs no mode check of its
       // own and an older client simply sees nothing extra.
       adaptive: this._adaptiveStatsCached(),
+      // When the whole fleet is out at once, and when the first account is
+      // back (#550). Null until there are 48 hours of samples.
+      fleetForecast: this.fleetForecastStatus(),
+      // The week ahead from the same simulation: each account's state changes
+      // and the pool's outages, at the measured load and a busier one.
+      fleetTimeline: this.fleetTimelineStatus(),
       accounts: this.accounts.map(a => ({
         name: a.name,
         type: a.type,
         provider: providerOf(a),
         orgName: a.orgName || null,
         priority: a.priority || 0,
+        // Requests forwarded to this account in the last LOAD_WINDOW_MS: the
+        // load mode's placement input, reported in every mode so an operator
+        // can see the skew before switching to it.
+        recentRequests: this.sessionTracker.recentRequestsFor(a.index),
         // The attached TUI spreads these fields onto its own account objects
         // and sorts its rows by this one, so without it `teamclaude attach`
         // draws array order beside a server TUI drawing the arrangement.
         displayOrder: a.displayOrder ?? null,
         disabled: a.disabled || false,
+        // No new conversations here while those on it run on, and how many
+        // are still on it: empty, and safe to disable or remove, at 0.
+        cordoned: a.cordoned === true,
+        ...(a.cordoned === true ? { cordonRemaining: this.cordonRemaining(a.index, sessions.knownPerAccount) } : {}),
         maxUsage: a.maxUsage ?? null,
+        // The operator's end time for the account (accounts[].endsAt) as epoch
+        // ms, so an outside tool can read back what the ranking is using.
+        endsAt: a.endsAt ?? null,
         maxSpend: a.maxSpend ?? null,
         // Raw per-account override (issue #409), same shapes as the fleet-wide
         // field, so a remote reader (the attach-mode TUI, a status --json
@@ -5295,10 +8506,16 @@ export class AccountManager {
         // rather than only seeing this account's already-resolved default.
         switchThreshold: a.switchThreshold ?? null,
         allowExtraUsage: a.allowExtraUsage === true,
+        preferExtraUsage: a.preferExtraUsage === true,
+        // A last-resort account, held back from automatic selection until the
+        // rest of the pool is dry and the reset redeemer has had its turn.
+        afterResets: a.afterResets === true,
+        localAI: a.localAI === true,
         // True while this account is the extra-usage fallback — serving past
         // its quota and billing for it. The one state `unavailable` alone
         // cannot tell apart from an account that is simply out.
         onExtraUsage: this.onExtraUsage(a.index),
+        fallbackTier: this.fallbackTier(a),
         // The account's own egress proxy, password masked (describeRouting):
         // the status payload crosses process boundaries to the attach TUI and
         // `status --json`, and a credential has no business in either.
@@ -5306,6 +8523,20 @@ export class AccountManager {
         status: a.status,
         // What put it in 'error' and what brings it back; null in every other state.
         errorReason: a.status === 'error' && a.errorReason ? { ...a.errorReason } : null,
+        // The last refresh that worked, in this process (null until one has):
+        // beside a refresh_rejected error it tells a token that died after
+        // days idle from one rotated away by another client (#629).
+        lastRefreshAt: a._lastRefreshAt ?? null,
+        // When the refresh token lapses (epoch ms). Present only when it is
+        // known: stated by the provider or the imported credential file
+        // (#674), or the 30 days a Claude sign-in that stated none is given.
+        ...(a.refreshTokenExpiresAt != null ? { refreshTokenExpiresAt: a.refreshTokenExpiresAt } : {}),
+        // A `login --long-lived` account, with when its token lapses (epoch
+        // ms, null when the entry states none). Present only on such an
+        // account: it is why the row has no plan, no probe and no usage read,
+        // and the date is what status counts down to the yearly re-login.
+        ...(a.longLived === true ? { longLived: true, expiresAt: a.expiresAt ?? null } : {}),
+        subscriptionLost: a.subscriptionLost ? { ...a.subscriptionLost } : null,
         // Why the account is out of rotation right now (null = it can serve).
         // Distinguishes a local threshold decision from an upstream rejection —
         // without it the two are indistinguishable in status output (#166).
@@ -5339,19 +8570,184 @@ export class AccountManager {
         entitlementDeniedUntil: a.entitlementDeniedUntil && a.entitlementDeniedUntil > Date.now()
           ? new Date(a.entitlementDeniedUntil).toISOString()
           : null,
+        entitlementDenial: a.entitlementDenial ? { ...a.entitlementDenial } : null,
+        familyRefusals: Object.values(a.familyRefusals ?? {}).map(r => ({
+          family: r.family,
+          model: r.model,
+          reason: r.reason,
+          detail: r.detail,
+          until: r.until && r.until > Date.now() ? new Date(r.until).toISOString() : null,
+          since: r.since,
+          count: r.count,
+        })),
+        modelDenials: [...(a.modelDenials?.values() ?? [])].map(d => ({
+          model: d.model,
+          until: d.until && d.until > Date.now() ? new Date(d.until).toISOString() : null,
+          detail: d.detail,
+          since: d.since,
+          count: d.count,
+        })),
         routingFailedUntil: a.routingFailedUntil && a.routingFailedUntil > Date.now()
           ? new Date(a.routingFailedUntil).toISOString()
           : null,
+        billingRejectedUntil: a.billingRejectedUntil && a.billingRejectedUntil > Date.now()
+          ? new Date(a.billingRejectedUntil).toISOString()
+          : null,
+        billingHold: a.billingRejectedUntil && a.billingRejectedUntil > Date.now() ? a.billingHold : null,
         credentialRejectedUntil: a.credentialRejectedUntil && a.credentialRejectedUntil > Date.now()
           ? new Date(a.credentialRejectedUntil).toISOString()
           : null,
+        // Prepaid API credit, present only with accounts[].credit. Built field
+        // by field (creditView): the admin key behind it never leaves the account.
+        ...(a.creditConfig ? { credit: this.creditStatus(a) } : {}),
       })),
     };
+  }
+
+  /**
+   * The account's prepaid API credit as payloads carry it (see creditView), or
+   * null without a credit setting. Turns the local ledger over to a new cycle
+   * first, so a cycle that ended while nothing was served reads as such.
+   * @param {Record<string, any>} account
+   * @param {number} [now]
+   */
+  creditStatus(account, now = Date.now()) {
+    if (!account?.creditConfig) return null;
+    rollCreditCycle(account, now);
+    return creditView(account, now);
+  }
+
+  /**
+   * Apply a reloaded credit setting. A different admin key drops what the old
+   * one read, its error and its backoff, so the new key is read at once and a
+   * reading from another organization is never shown under it. A changed
+   * amount or renewal day, or a removed setting, lifts a hold to the cycle's
+   * end (markBillingRejected): it was worked out from the setting the operator
+   * has just corrected. Any other reload leaves it: a reload also follows
+   * edits that have nothing to do with this key, and the credit is still spent.
+   * @param {number} accountIndex
+   * @param {import('./api-credit.js').CreditConfig|null} credit
+   */
+  setCreditConfig(accountIndex, credit) {
+    const account = this.accounts[accountIndex];
+    if (!account) return;
+    const old = account.creditConfig;
+    if (account.billingHold === 'credit'
+        && (!credit || credit.anchorDay !== old?.anchorDay || credit.amountMinor !== old?.amountMinor)) {
+      this.clearBillingRejected(accountIndex);
+    }
+    const before = account.creditConfig?.adminKey ?? null;
+    account.creditConfig = credit;
+    if (!account.creditState) account.creditState = emptyCreditState();
+    if ((credit?.adminKey ?? null) !== before) account.creditState.admin = null;
+    if (!credit) account.creditState = emptyCreditState();
+  }
+
+  /**
+   * The accounts the fleet forecast covers: Anthropic subscription accounts in
+   * rotation (not disabled) that carry an entry id, which keys their history.
+   * A Codex account is a separate pool, and an API key meters no window.
+   */
+  _fleetForecastAccounts() {
+    return this.accounts.filter(a => providerOf(a) === DEFAULT_PROVIDER && isSubscriptionAccount(a) && !a.disabled && typeof a.id === 'string' && a.id);
+  }
+
+  /**
+   * Take one quota-series sample per forecast account whose last one is at
+   * least SAMPLE_INTERVAL_MS old, from the readings already held — never an
+   * upstream call. An account the proxy has not read in its current windows
+   * gets none. Then prune: samples past their age or cap, and the history of
+   * any account no longer in the manager. Returns whether the series changed,
+   * so the caller knows to write it.
+   * @param {number} [now]
+   */
+  sampleQuotaSeries(now = Date.now()) {
+    // A window whose reset has passed still holds its old reading until a
+    // sweep clears it; sampled as-is, it would read as spend in the new window.
+    this.sweepExpiredQuotas();
+    let changed = false;
+    for (const a of this._fleetForecastAccounts()) {
+      /** @type {Record<string, any>} */
+      const q = a.quota || {};
+      if (q.unified7dSeenAt == null && q.unified5hSeenAt == null) continue;
+      if (this.quotaSeries.record(a.id, {
+        weekly: q.unified7d, weeklyResetAt: q.unified7dReset, fiveHour: q.unified5h, fiveHourResetAt: q.unified5hReset,
+      }, now)) changed = true;
+    }
+    const live = this.accounts.map(a => a.id).filter(id => typeof id === 'string' && id);
+    if (this.quotaSeries.prune(live, now)) changed = true;
+    return changed;
+  }
+
+  /**
+   * `fleetForecast` for status (#550): when every account is out at once and
+   * when the first one is back, from the stored series. Null until the series
+   * spans 48 hours, and when nothing runs out within the forecast horizon.
+   * @param {number} [now]
+   */
+  fleetForecastStatus(now = Date.now()) {
+    return this._fleetForecasts(now).forecast;
+  }
+
+  /**
+   * `fleetTimeline` for status: the week ahead from the same simulation, each
+   * account's state changes keyed by its name and the pool's outages, with
+   * the outages of a busier fleet beside them. Null until the series spans 48
+   * hours; unlike fleetForecast it answers when nothing runs out.
+   * @param {number} [now]
+   */
+  fleetTimelineStatus(now = Date.now()) {
+    return this._fleetForecasts(now).timeline;
+  }
+
+  /**
+   * Both fleet answers, cached for a minute per series revision: status is
+   * polled every few seconds, and a minute moves neither much.
+   * @param {number} now
+   */
+  _fleetForecasts(now) {
+    // The series object is part of the key: the server swaps in the one it
+    // loaded from disk, whose revision can equal the empty one's.
+    const series = this.quotaSeries;
+    const key = `${series.revision}:${Math.floor(now / 60_000)}`;
+    if (this._fleetForecastCache?.series === series && this._fleetForecastCache.key === key) return this._fleetForecastCache.value;
+    const accounts = this._fleetForecastAccounts().filter(a => this.quotaSeries.samples(a.id).length);
+    // No prototype: the keys are entry ids, and `__proto__` is a valid one.
+    /** @type {Record<string, import('./fleet-forecast.js').BucketThresholds>} */
+    const thresholds = Object.create(null);
+    for (const a of accounts) thresholds[a.id] = { weekly: this.thresholdFor('unified7d', a), fiveHour: this.thresholdFor('unified5h', a) };
+    const input = {
+      series: this.quotaSeries.all(),
+      accounts: accounts.map(a => ({
+        id: a.id, weekly: a.quota?.unified7d, weeklyResetAt: a.quota?.unified7dReset, fiveHour: a.quota?.unified5h, fiveHourResetAt: a.quota?.unified5hReset,
+        weight: quotaTier(a).weight,
+      })),
+      thresholds,
+      now,
+    };
+    const forecast = forecastFleet(input);
+    const base = fleetTimeline(input);
+    const busier = base && fleetTimeline({ ...input, loadFactor: BUSIER_LOAD_FACTOR });
+    /** @type {FleetTimelineStatus|null} */
+    let timeline = null;
+    if (base) {
+      // Status names accounts, so the timeline does too; the id stays inside.
+      const names = new Map(accounts.map(a => [a.id, a.name]));
+      /** @type {Record<string, import('./fleet-forecast.js').AccountState[]>} */
+      const byName = Object.create(null);
+      for (const [id, states] of Object.entries(base.accounts)) byName[names.get(id) ?? id] = states;
+      timeline = { from: base.from, to: base.to, accounts: byName, outages: base.outages, busier: { loadFactor: BUSIER_LOAD_FACTOR, outages: busier ? busier.outages : [] } };
+    }
+    const value = { forecast, timeline };
+    this._fleetForecastCache = { series, key, value };
+    return value;
   }
 
   /** Return per-account quota and fleet aggregates for status clients. */
   getQuotaSummary() {
     this.refreshExpiredQuotas();
-    return buildQuotaSummary(this.accounts);
+    const now = Date.now();
+    for (const a of this.accounts) rollCreditCycle(a, now);
+    return buildQuotaSummary(this.accounts, now);
   }
 }

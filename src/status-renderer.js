@@ -1,8 +1,11 @@
 import { formatMoney } from './oauth.js';
-import { findFamilyBlock, modelGlobOverlaps, gatingUtilization, resolveMaxUsage, resolveSwitchThreshold, resolveFleetThreshold, switchThresholdDiffs, resolveMaxSpendMinor, spendCapReached } from './model.js';
-import { safeLine } from './safe-text.js';
+import { findFamilyBlock, familyLabel, heldFamilyRefusals, modelGlobOverlaps, gatingUtilization, resolveMaxUsage, resolveSwitchThreshold, resolveFleetThreshold, switchThresholdDiffs, resolveMaxSpendMinor, spendCapReached } from './model.js';
+import { safeLine, sanitizeText } from './safe-text.js';
+import { isRefused } from './account-refusal.js';
 import { ROUTE_COLORS } from './config-ops.js';
 import { describeRouting } from './account-routing.js';
+import { describeEndsAt } from './ends-at.js';
+import { accountRefreshTokenExpiry, loginCommandFor } from './refresh-token-expiry.js';
 
 const ESC = '\x1b[';
 const RESET = `${ESC}0m`;
@@ -42,6 +45,12 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
   if (status.sessions) {
     lines.push(`${paint.dim('Sessions'.padEnd(12))} ${formatSessions(status.sessions, paint)}`);
   }
+  // Sessions the operator held on one account (`switch --session`), so one
+  // that will not follow the fleet is never a mystery. Absent when there are none.
+  const sessionPins = Array.isArray(status.sessionPins) ? status.sessionPins : [];
+  if (sessionPins.length) {
+    lines.push(`${paint.dim('Pinned'.padEnd(12))} ${formatSessionPins(sessionPins, paint)}`);
+  }
   lines.push(`${paint.dim('Probe'.padEnd(12))} ${formatProbeSummary(probe, now, paint)}`);
   if (warm.enabled) {
     lines.push(`${paint.dim('Keep-warm'.padEnd(12))} ${formatProbeSummary(warm, now, paint)}`);
@@ -49,6 +58,13 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
   if (status.server?.startedAt || status.server?.uptimeSeconds != null) {
     lines.push(`${paint.dim('Server'.padEnd(12))} ${formatServerSummary(status.server, now)}`);
   }
+  // The managed oxinfer instance (local-ai.js), only when the config has one.
+  if (status.localAI?.enabled || status.localAI?.state === 'error') {
+    lines.push(`${paint.dim('Local AI'.padEnd(12))} ${localAIText(status.localAI)}`);
+  }
+  // Only when the fleet runs out within the forecast horizon (#550).
+  const fleetForecast = fleetForecastText(status.fleetForecast, now);
+  if (fleetForecast) lines.push(`${paint.dim('Fleet'.padEnd(12))} ${paint.yellow(fleetForecast)}`);
   lines.push('');
 
   for (const line of routingLines(status.routes, blocked, paint)) lines.push(line);
@@ -72,12 +88,33 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
     if (threshold) lines.push(`  ${threshold}`);
     const egress = egressProxyLine(account, paint);
     if (egress) lines.push(`  ${egress}`);
+    const ends = endsAtLine(account, now, paint);
+    if (ends) lines.push(`  ${ends}`);
     const why = unavailableLine(account, paint);
     if (why) lines.push(`  ${why}`);
+    const denied = entitlementLine(account, now, paint);
+    if (denied) lines.push(`  ${denied}`);
+    const unserved = modelDenialLine(account, now, paint);
+    if (unserved) lines.push(`  ${unserved}`);
+    const credits = familyRefusalLine(account, now, paint);
+    if (credits) lines.push(`  ${credits}`);
+    const login = loginExpiryLine(account, paint, now);
+    if (login) lines.push(`  ${login}`);
+    const token = longLivedLine(account, paint);
+    if (token) lines.push(`  ${token}`);
+    const plan = subscriptionLostLine(account, paint, now);
+    if (plan) lines.push(`  ${plan}`);
     const spend = spendLine(account, paint);
     if (spend) lines.push(`  ${spend}`);
+    const credit = creditText(account.credit, now);
+    if (credit) {
+      const short = account.credit?.error || account.credit?.incomplete || account.credit?.remainingMinor === 0;
+      lines.push(`  ${paint.dim('Credit'.padEnd(8))} ${(short ? paint.yellow : (/** @type {string} */ t) => t)(safeLine(credit, 400))}`);
+    }
     const resetCredits = resetCreditLine(account, paint, now);
     if (resetCredits) lines.push(`  ${resetCredits}`);
+    const redeem = autoRedeemLine(account, paint);
+    if (redeem) lines.push(`  ${redeem}`);
     const outside = outsideSpendText(account.quota?.outsideSpend);
     if (outside) lines.push(`  ${paint.dim('Outside'.padEnd(8))} ${outside}`);
     const forecast = forecastText(account.quota?.forecast, now);
@@ -149,12 +186,50 @@ export const UNAVAILABLE_TEXT = {
   'spend-capped': 'extra-usage spend cap reached (maxSpend)',
   'advisor-capped': "advisor model's usage cap reached (maxUsage)",
   entitlement: 'upstream refused this account for the organization (cooldown)',
+  'credits-required': "the plan needs usage credits for this model's family (held, then re-checked)",
   routing: "the account's routing proxy is unreachable (cooldown)",
+  billing: 'upstream billing refused usage (held, then retried); check billing or purchase credits',
   credential: 'upstream rejected its API key with a 401 (cooldown, then retried)',
   route: 'no route allows this account',
+  'local-only': 'local AI: serves only the models its modelMap or a route sends it',
   'advisor-quota': "advisor model's weekly bucket spent",
   'advisor-route': 'no route allows the advisor model',
+  'advisor-stripped': 'drops the advisor tool (stripRequestFields: tools.advisor)',
+  cordoned: 'cordoned: takes no new conversations',
 };
+
+// The `billing` reason on a key with a `credit` setting, held until the
+// credit renews rather than for a cooldown (AccountManager.markBillingRejected).
+const BILLING_CREDIT_TEXT = 'upstream billing refused usage: the credit is spent until the cycle renews (re-enable to retry sooner)';
+
+/**
+ * The local AI instance in one line, from the status payload's `localAI`.
+ * Strings in it come off the wire, so each is bounded and sanitized.
+ * @param {Record<string, any>|null|undefined} local
+ * @returns {string}
+ */
+export function localAIText(local) {
+  if (!local) return 'not configured';
+  const version = local.version ? `oxinfer ${safeLine(local.version, 16)}` : 'oxinfer';
+  switch (local.state) {
+    case 'running':
+      return `running: ${version}, pid ${Number(local.pid) || '?'}, port ${Number(local.port) || '?'}`;
+    case 'starting':
+      return `starting ${version}`;
+    case 'installing':
+      return 'installing oxinfer';
+    case 'stopped':
+      return local.idle
+        ? `stopped after ${Number(local.idleShutdownMinutes) || '?'} idle minutes; the next local request starts it`
+        : 'stopped; the next local request starts it';
+    case 'error':
+      return `error: ${safeLine(local.error || 'unknown', 160)}${local.restartAt ? ` (retry at ${safeLine(local.restartAt, 30)})` : ''}`;
+    case 'disabled':
+      return 'not enabled';
+    default:
+      return safeLine(local.state, 20);
+  }
+}
 
 /**
  * The paid-overage warning line, or null when this account cannot bill and
@@ -177,7 +252,8 @@ export function spendLine(account, paint) {
   // The operator's own ceiling (accounts[].maxSpend), drawn beside the upstream
   // figure it is judged against so the two read in one glance: `$14.35 of
   // $10,000.00 used this month, cap $20.00`. Named `cap` like the usage caps on
-  // the bars above — same word, same meaning: at it the account gets nothing.
+  // the bars above: at it the account bills nothing more, and serves only what
+  // its included quota still covers.
   const capMinor = resolveMaxSpendMinor(account?.maxSpend, spend);
   const cap = capMinor == null ? '' : `, cap ${formatMoney({ ...spend, usedMinor: capMinor, limitMinor: null })}`;
   if (spend.enabled) {
@@ -240,6 +316,108 @@ export function outsideSpendText(outsideSpend) {
     return label + ': not observed (quota probe off?)';
   });
   return parts.join(' \u00b7 ');
+}
+
+/**
+ * The prepaid-credit read-out for one API-key account (accounts[].credit), or
+ * null when it has none. One phrase per fact, joined with " · ":
+ *
+ *   "$176.55 of $200.00 left ($23.45 spent) · renews in 26d (2026-12-02) · Admin API cost report, read 4m ago"
+ *   "at most $191.20 of $200.00 left ($8.80 spent) · renews in 26d (2026-12-02) · estimate: replies through this proxy only, since 2026-11-02"
+ *
+ * plus "incomplete: …" naming any model the local estimate could not price,
+ * and "cost report failed: …" while the admin read is failing. Never a zero
+ * for a spend that was not read: "spend not read yet" instead.
+ *
+ * Pure and closure-free on purpose, like outsideSpendText: the dashboard
+ * serializes it into its page with toString().
+ *
+ * @param {any} credit  a creditView (api-credit.js)
+ * @param {number} now  ms epoch
+ * @returns {string|null}
+ */
+export function creditText(credit, now) {
+  if (!credit || typeof credit !== 'object') return null;
+  var exp = typeof credit.exponent === 'number' ? credit.exponent : 2;
+  var sym = credit.currency === 'USD' ? '$' : '';
+  var money = function (/** @type {number} */ minor) {
+    var t = (minor / Math.pow(10, exp)).toLocaleString('en-US', { minimumFractionDigits: exp, maximumFractionDigits: exp });
+    return sym ? sym + t : t + (credit.currency ? ' ' + credit.currency : '');
+  };
+  var ago = function (/** @type {unknown} */ stamp) {
+    var t = typeof stamp === 'string' ? Date.parse(stamp) : NaN;
+    if (!isFinite(t)) return null;
+    var m = Math.max(0, Math.round((now - t) / 60000));
+    if (m < 1) return 'just now';
+    if (m < 60) return m + 'm ago';
+    var h = Math.round(m / 60);
+    return h < 48 ? h + 'h ago' : Math.round(h / 24) + 'd ago';
+  };
+  var parts = [];
+  var amount = typeof credit.amountMinor === 'number' ? money(credit.amountMinor) : '?';
+  if (typeof credit.remainingMinor !== 'number') {
+    parts.push(amount + ' credit, spend not read yet');
+  } else {
+    var left = (credit.upperBound ? 'at most ' : '') + money(credit.remainingMinor) + ' of ' + amount + ' left';
+    left += credit.exceededMinor > 0 ? ', exceeded by ' + money(credit.exceededMinor) : ' (' + money(credit.spentMinor || 0) + ' spent)';
+    parts.push(left);
+  }
+  var end = typeof credit.cycleEnd === 'string' ? Date.parse(credit.cycleEnd) : NaN;
+  if (isFinite(end)) {
+    var hours = Math.max(0, Math.floor((end - now) / 3600000));
+    parts.push('renews in ' + (hours >= 48 ? Math.floor(hours / 24) + 'd' : hours + 'h') + ' (' + credit.cycleEnd.slice(0, 10) + ')');
+  }
+  if (credit.source === 'admin') {
+    var read = ago(credit.asOf);
+    parts.push('Admin API cost report' + (read ? ', read ' + read : ''));
+  } else if (credit.source === 'local') {
+    parts.push('estimate: replies through this proxy only' + (typeof credit.trackedSince === 'string' ? ', since ' + credit.trackedSince.slice(0, 10) : ''));
+  }
+  if (credit.incomplete) {
+    var n = credit.incomplete.replies || 0;
+    var names = (credit.incomplete.models || []).map(function (/** @type {any} */ m) { return m.model; }).join(', ');
+    parts.push('incomplete: ' + n + ' unpriced repl' + (n === 1 ? 'y' : 'ies') + (names ? ' (' + names + ')' : ''));
+  }
+  if (credit.error) {
+    var failed = ago(credit.error.at);
+    parts.push('cost report failed: ' + credit.error.message + (failed ? ' (' + failed + ')' : ''));
+  }
+  return parts.join(' \u00b7 ');
+}
+
+/**
+ * The fleet forecast as one line, or null when there is none (#550):
+ *
+ *   "all accounts out in ~31h (weekly), first back 4h later"
+ *   "all accounts out now (5h), first back in 2h"
+ *
+ * Pure and closure-free on purpose, like forecastText: the dashboard
+ * serializes it into its page with toString().
+ *
+ * @param {{allOutAt?: number|null, firstBackAt?: number|null, boundBy?: string|null, ratePerDay?: number|null}|null|undefined} fleet
+ * @param {number} now  ms epoch
+ * @returns {string|null}
+ */
+export function fleetForecastText(fleet, now) {
+  if (!fleet || typeof fleet.allOutAt !== 'number') return null;
+  /** @param {number} ms */
+  var dur = function (ms) {
+    var minutes = Math.max(1, Math.round(ms / 60000));
+    if (minutes < 60) return minutes + 'm';
+    var hours = Math.round(minutes / 60);
+    if (hours < 48) return hours + 'h';
+    var days = Math.floor(hours / 24);
+    var rem = hours % 24;
+    return rem ? days + 'd' + rem + 'h' : days + 'd';
+  };
+  var out = fleet.allOutAt > now;
+  var bucket = fleet.boundBy === '5h' ? '5h' : 'weekly';
+  var text = 'all accounts out ' + (out ? 'in ~' + dur(fleet.allOutAt - now) : 'now') + ' (' + bucket + ')';
+  var back = fleet.firstBackAt;
+  if (typeof back === 'number' && back > now) {
+    text += out ? ', first back ' + dur(back - fleet.allOutAt) + ' later' : ', first back in ' + dur(back - now);
+  }
+  return text;
 }
 
 /**
@@ -320,6 +498,17 @@ export function showSessionRow(quota) {
 }
 
 /**
+ * showSessionRow's rule for the shared weekly window, which a Team seat lacks.
+ *
+ * @param {{weeklyWindowStated?: boolean, unified7d?: number|null}|null|undefined} quota
+ * @returns {boolean}
+ */
+export function showWeeklyRow(quota) {
+  var q = quota || {};
+  return q.weeklyWindowStated !== false || q.unified7d != null;
+}
+
+/**
  * The free-reset-credit line, or null when this account holds none.
  *
  * Its own line rather than another bar: every bar above measures an allowance
@@ -338,15 +527,50 @@ export function showSessionRow(quota) {
  */
 export function resetCreditLine(account, paint, now = Date.now()) {
   const credits = account?.quota?.resetCredits;
-  const available = heldResetCredits(account?.quota, now);
-  if (!available) return null;
-  const noun = `free rate-limit reset ${available === 1 ? 'credit' : 'credits'}`;
+  const { general, fable, generalExpiresAt, fableExpiresAt } = heldResetKinds(account?.quota, now);
+  if (!general && !fable) return null;
+  // Both kinds held on different dates: each is dated in place, since they can
+  // lapse months apart. Otherwise the one date goes with the notes.
+  const both = general > 0 && fable > 0 && generalExpiresAt !== fableExpiresAt;
+  const dated = (/** @type {string} */ text, /** @type {number|null} */ at) => (both && at != null ? `${text} (expires ${formatDuration(at - now)})` : text);
+  const held = [];
+  if (general) held.push(dated(`${general} free rate-limit reset ${general === 1 ? 'credit' : 'credits'}`, generalExpiresAt));
+  if (fable) held.push(dated(`${fable} Fable ${fable === 1 ? 'reset' : 'resets'}`, fableExpiresAt));
   const notes = [];
   if (credits.applicable === 0) notes.push('none applicable to a window right now');
-  if (Number.isFinite(credits.expiresAt)) notes.push(`expires ${formatDuration(credits.expiresAt - now)}`);
+  const soleExpiry = both ? null : (general ? generalExpiresAt : fableExpiresAt);
+  if (soleExpiry != null) notes.push(`expires ${formatDuration(soleExpiry - now)}`);
   if (Number.isFinite(credits.seenAt)) notes.push(`as of ${formatAgo(Math.min(credits.seenAt, now), now)}`);
   const note = notes.length ? ` — ${notes.join(', ')}` : '';
-  return `${paint.dim('Reset'.padEnd(8))} ${paint.cyan(`${available} ${noun}`)}${paint.gray(note)}`;
+  return `${paint.dim('Reset'.padEnd(8))} ${paint.cyan(held.join(', '))}${paint.gray(note)}`;
+}
+
+/**
+ * The auto-redeem policy's standing on this account: whether the automatic
+ * policy may spend one of its reset credits, why not when it may not, and what
+ * a credit spent now would buy (a Codex reset restarts the 7-day timer, so a
+ * credit is worth the days left to the natural reset over seven).
+ *
+ * Drawn only where the payload carries the block — Codex rows from a server
+ * that computes it — so an older server, or a Claude row, prints nothing.
+ *
+ * @param {Record<string, any>|null|undefined} account  a row of the status payload
+ * @param {ReturnType<typeof colors>} paint
+ */
+export function autoRedeemLine(account, paint) {
+  const view = account?.autoRedeem;
+  if (!view || typeof view !== 'object') return null;
+  // The weeks and the days as the server states them, each to the step below
+  // from one reading (codex-reset-policy.js), so they cannot disagree on one
+  // line; worked back from the weeks only for a server older than the field.
+  const days = Number.isFinite(view.daysToReset) ? view.daysToReset : view.creditValueWeeks * 7;
+  const value = Number.isFinite(view.creditValueWeeks)
+    ? `credit worth ${view.creditValueWeeks.toFixed(2)} of a week (${days.toFixed(1)}d to reset)`
+    : 'credit value unknown (no reset time)';
+  const state = view.armed
+    ? paint.green('armed')
+    : `${paint.yellow('exempt')}${view.exemptReason ? paint.gray(` — ${safeLine(view.exemptReason, 160)}`) : ''}`;
+  return `${paint.dim('Redeem'.padEnd(8))} ${state}${paint.gray(`, ${value}`)}`;
 }
 
 // How long a reset-credit reading is worth showing. Nothing refreshes the count
@@ -358,8 +582,8 @@ export const RESET_CREDIT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * How many reset credits to REPORT for this quota: the held count while the
- * reading is fresh, 0 once it is older than RESET_CREDIT_MAX_AGE_MS, past its
- * stated `expiresAt`, or states no positive count. One rule for the status screen and the TUI row, so the two
+ * reading is fresh, 0 once it is older than RESET_CREDIT_MAX_AGE_MS or states
+ * no positive count, less any kind past its own stated expiry (heldResetKinds). One rule for the status screen and the TUI row, so the two
  * cannot disagree about whether a credit is there (the dashboard page applies
  * the same cut-off in its own serialized helper).
  *
@@ -371,29 +595,213 @@ export const RESET_CREDIT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
  * @returns {number}
  */
 export function heldResetCredits(quota, now = Date.now()) {
+  const { general, fable } = heldResetKinds(quota, now);
+  return general + fable;
+}
+
+/**
+ * The reported resets by kind, each with when it lapses: `general` (every
+ * Codex credit, and a Claude reset that clears the shared windows) and `fable`
+ * (see bankedResets in oauth.js). Both are 0 for a reading heldResetCredits
+ * would not report, and a kind past its own expiry is 0 while the other stands.
+ *
+ * A reading without `fableExpiresAt` (Codex, or one stored before the kinds
+ * were dated apart) has one `expiresAt` for everything it holds.
+ *
+ * @param {Record<string, any>|null|undefined} quota
+ * @param {number} [now]
+ * @returns {{general: number, fable: number, generalExpiresAt: number|null, fableExpiresAt: number|null}}
+ */
+export function heldResetKinds(quota, now = Date.now()) {
+  const none = { general: 0, fable: 0, generalExpiresAt: null, fableExpiresAt: null };
   const credits = quota?.resetCredits;
   const available = credits?.available;
-  if (!Number.isFinite(available) || available <= 0) return 0;
-  if (Number.isFinite(credits.seenAt) && now - credits.seenAt > RESET_CREDIT_MAX_AGE_MS) return 0;
+  if (!Number.isFinite(available) || available <= 0) return none;
+  if (Number.isFinite(credits.seenAt) && now - credits.seenAt > RESET_CREDIT_MAX_AGE_MS) return none;
+  const at = (/** @type {unknown} */ v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const generalExpiresAt = at(credits.expiresAt);
+  const fableExpiresAt = 'fableExpiresAt' in credits ? at(credits.fableExpiresAt) : generalExpiresAt;
+  let fable = Number.isFinite(credits.fable) && credits.fable > 0 ? Math.min(credits.fable, available) : 0;
+  let general = available - fable;
   // A grant past its stated expiry is gone whatever the last reading said.
-  if (Number.isFinite(credits.expiresAt) && credits.expiresAt <= now) return 0;
-  return available;
+  if (generalExpiresAt != null && generalExpiresAt <= now) general = 0;
+  if (fableExpiresAt != null && fableExpiresAt <= now) fable = 0;
+  return {
+    general,
+    fable,
+    generalExpiresAt: general ? generalExpiresAt : null,
+    fableExpiresAt: fable ? fableExpiresAt : null,
+  };
+}
+
+// Upstream refused the account itself: its words, and its link when the
+// shortened words lost it.
+function refusalText(/** @type {Record<string, any>} */ err) {
+  const detail = safeLine(err.detail, 200);
+  const link = err.link && !detail.includes(err.link) ? ` ${sanitizeText(err.link)}` : '';
+  return `refused by upstream: ${detail}${link} — once resolved, run: ${safeLine(err.remedy, 40)}`;
+}
+
+/**
+ * `; last good refresh 3d ago` beside a rejected refresh token, when this
+ * process saw one succeed (#629); empty otherwise.
+ * @param {any} account
+ * @param {any} err
+ */
+function lastGoodRefresh(account, err) {
+  if (err?.code !== 'refresh_rejected' || !Number.isFinite(account?.lastRefreshAt)) return '';
+  return `; last good refresh ${formatAgo(account.lastRefreshAt, Date.now())}`;
+}
+
+/**
+ * How many of the reported resets are Fable resets (see bankedResets in
+ * oauth.js): 0 wherever heldResetCredits reports none, and never more than it
+ * does. A Codex reading carries no `fable` count, so all of its credits stay
+ * general ones.
+ *
+ * @param {Record<string, any>|null|undefined} quota
+ * @param {number} [now]
+ */
+export function heldFableResets(quota, now = Date.now()) {
+  return heldResetKinds(quota, now).fable;
 }
 
 export function unavailableLine(account, paint) {
   const reason = account?.unavailable;
   if (!reason) return null;
+  // Not blocked: it keeps serving the conversations on it, and says how many.
+  if (reason === 'cordoned') {
+    const left = Number.isFinite(account.cordonRemaining) ? `; ${account.cordonRemaining} still on it` : '';
+    return `${paint.dim('Cordoned'.padEnd(8))} ${paint.yellow(`takes no new conversations${left}`)}`;
+  }
+  // A refusal outlasts a cap or a cooldown ranked above it, so it is named
+  // whatever `unavailable` says, short of the operator's own disable.
+  const refused = reason !== 'disabled' && isRefused(account);
   const err = reason === 'error' ? account.errorReason : null;
-  const text = err
-    ? `needs a re-login: ${safeLine(err.detail, 120)} — run: ${safeLine(err.remedy, 40)}`
-    : UNAVAILABLE_TEXT[reason] || safeLine(reason, 64);
+  const text = refused ? refusalText(account.errorReason)
+    : reason === 'billing' && account.billingHold === 'credit' ? BILLING_CREDIT_TEXT
+    : !err ? UNAVAILABLE_TEXT[reason] || safeLine(reason, 64)
+    : `needs a re-login: ${safeLine(err.detail, 120)}${lastGoodRefresh(account, err)} — run: ${safeLine(err.remedy, 40)}`;
   // An account serving as the extra-usage fallback reads as out of quota like
   // any other, yet is taking traffic and billing for it. Say so on the line
   // that would otherwise tell the operator it is idle.
   if (account.onExtraUsage) {
+    // With `preferExtraUsage` the account is past its threshold by the
+    // operator's own choice, so while it can still serve that way the line
+    // says what it is doing and not that it is blocked. Without the key the
+    // line is the one it always was.
+    if (account.preferExtraUsage === true && account.fallbackTier) {
+      return `${paint.dim('Usage'.padEnd(8))} ${paint.red('serving on extra usage (paid overage), billing')}`;
+    }
     return `${paint.dim('Blocked'.padEnd(8))} ${paint.yellow(text)} ${paint.red('\u2014 serving on extra usage (paid overage), billing')}`;
   }
+  // Past its switch threshold, yet the fallback could still serve from it
+  // (AccountManager.fallbackTier). Included quota is known from the buckets.
+  // Paid credits are not: the tier is 'paid' whenever nothing says overage is
+  // off, which includes an account whose usage was never probed, so the line
+  // claims credits only when the spend reading says overage is on upstream.
+  const capacity = account.fallbackTier === 'free' ? 'included quota available past switch threshold'
+    : account.fallbackTier === 'paid' && account.quota?.spend?.enabled === true ? 'subscription usage credits available'
+    : null;
+  if (capacity) {
+    const policy = account.preferExtraUsage === true ? 'extra-usage preference enabled' : 'fallback after normal rotation';
+    return `${paint.dim('Fallback'.padEnd(8))} ${paint.yellow(capacity)} (${policy})`;
+  }
   return `${paint.dim('Blocked'.padEnd(8))} ${paint.yellow(text)}`;
+}
+
+/**
+ * When the account's refresh token lapses and a new sign-in is due — only for
+ * an account with a known date: one its provider or imported credential file
+ * stated (#674), or the 30 days a Claude sign-in that stated none is given; a
+ * row with none gets no line. Yellow, with the command, once
+ * it is within the warning window or past. A long-lived account gets the same
+ * row for the token itself, which lapses a year after its login.
+ * @param {any} account
+ * @param {ReturnType<typeof colors>} paint
+ * @param {number} [now]
+ */
+export function loginExpiryLine(account, paint, now = Date.now()) {
+  const view = accountRefreshTokenExpiry(account, now);
+  if (!view) return null;
+  const label = paint.dim('Login'.padEnd(8));
+  if (!view.warn) return `${label} ${view.text}`;
+  return `${label} ${paint.yellow(view.text)} ${paint.gray(`\u2014 run: ${loginCommandFor(account)}`)}`;
+}
+
+/**
+ * Why a `login --long-lived` account shows less than its neighbours: its token
+ * serves inference only, so no plan, usage read or probe stands behind the
+ * row, and its quota bars stay empty until a response of its own states them.
+ * @param {any} account
+ * @param {ReturnType<typeof colors>} paint
+ */
+export function longLivedLine(account, paint) {
+  if (account?.longLived !== true) return null;
+  return `${paint.dim('Token'.padEnd(8))} long-lived, inference only: plan and usage are not read, quota is taken from response headers`;
+}
+
+// Upstream's refusal outlives its cooldown, so the account reads as denied
+// until it serves again rather than healthy between re-checks.
+/** @param {any} account @param {number} now @param {ReturnType<typeof colors>} paint */
+function entitlementLine(account, now, paint) {
+  const denial = account?.entitlementDenial;
+  if (!denial) return null;
+  const since = formatAgo(denial.since, now);
+  // The payload can come from another process: only a whole number is a count.
+  const count = Number.isSafeInteger(denial.count) ? denial.count : 1;
+  const when = count > 1 ? `${count} in a row, first ${since}` : since;
+  const text = safeLine(denial.detail ?? '', 200) || 'OAuth entitlement denied';
+  return `${paint.dim('Denied'.padEnd(8))} ${paint.yellow(text)} ${paint.dim(`\u2014 ${when}`)}`;
+}
+
+// A plan that does not serve a model bars only that model, so the account
+// still reads active above. Like the entitlement line, an entry outlives its
+// cooldown until a later request for the model is served.
+/** @param {any} account @param {number} now @param {ReturnType<typeof colors>} paint */
+function modelDenialLine(account, now, paint) {
+  const denials = Array.isArray(account?.modelDenials) ? account.modelDenials : [];
+  if (!denials.length) return null;
+  const models = denials.map((/** @type {any} */ d) => {
+    const until = parseTs(d?.until);
+    // The payload can come from another process: only a whole number is a count.
+    const count = Number.isSafeInteger(d?.count) ? d.count : 1;
+    const wait = until && until > now ? `retry in ${formatDuration(until - now)}` : 're-admitted';
+    return `${safeLine(d?.model ?? '', 64) || '?'} (${wait}${count > 1 ? `, ${count} in a row` : ''})`;
+  });
+  return `${paint.dim('Models'.padEnd(8))} ${paint.yellow(`plan does not serve ${models.join(', ')}`)}`;
+}
+
+// A family the plan wants usage credits for bars only that family, so the
+// account still reads active above. The entry outlives its hold until a later
+// request for the family is served.
+/** @param {any} account @param {number} now @param {ReturnType<typeof colors>} paint */
+export function familyRefusalLine(account, now, paint) {
+  const refusals = Array.isArray(account?.familyRefusals) ? account.familyRefusals : [];
+  if (!refusals.length) return null;
+  const families = refusals.map((/** @type {any} */ r) => {
+    const until = parseTs(r?.until);
+    // The payload can come from another process: only a whole number is a count.
+    const count = Number.isSafeInteger(r?.count) ? r.count : 1;
+    const why = r?.reason === 'allowance-spent' ? 'included allowance spent' : 'not in plan';
+    const wait = until && until > now ? `re-check in ${formatDuration(until - now)}` : 're-checked on the next request';
+    return `${familyLabel(safeLine(r?.family ?? '', 16) || 'other')} ${why} (usage credits required; ${wait}${count > 1 ? `, ${count} in a row` : ''})`;
+  });
+  return `${paint.dim('Credits'.padEnd(8))} ${paint.yellow(families.join(', '))}`;
+}
+
+/**
+ * @param {any} account
+ * @param {any} paint
+ * @param {number} [now]
+ */
+export function subscriptionLostLine(account, paint, now = Date.now()) {
+  const lost = account?.subscriptionLost;
+  if (!lost) return null;
+  const since = parseTs(lost.since);
+  const when = since ? ` (since ${formatAgo(Math.min(since, now), now)})` : '';
+  const text = `its OAuth profile no longer shows the Claude ${safeLine(lost.plan, 16)} plan${when}`;
+  return `${paint.dim('Plan'.padEnd(8))} ${paint.yellow(text)} ${paint.gray('\u2014 renew the plan or disable the account')}`;
 }
 
 // Compact names for the "switch NN%" line below — short enough that several
@@ -447,6 +855,22 @@ export function egressProxyLine(account, paint) {
   const text = typeof r === 'string' ? r : describeRouting(r);
   if (!text) return null;
   return `${paint.dim('Egress'.padEnd(8))} ${paint.cyan(`via ${text}`)}`;
+}
+
+/**
+ * "Ends     2026-12-01 (in 6 days)" — the end time the operator set for the
+ * account (accounts[].endsAt), or null when it has none. Yellow while it is
+ * ahead, since that is when it moves traffic; gray once passed, when it is
+ * only a record.
+ * @param {any} account
+ * @param {number} now
+ * @param {any} paint
+ */
+export function endsAtLine(account, now, paint) {
+  const endsAt = account?.endsAt;
+  // The payload can come from another process: only a real instant is drawn.
+  if (typeof endsAt !== 'number' || !Number.isFinite(endsAt) || endsAt <= 0) return null;
+  return `${paint.dim('Ends'.padEnd(8))} ${(endsAt > now ? paint.yellow : paint.gray)(describeEndsAt(endsAt, now))}`;
 }
 
 function colors(enabled) {
@@ -552,7 +976,17 @@ function renderAccountHeader(account, currentAccount, paint, now, followSessions
   // fleet runs dry which accounts would start billing; serving on it is said
   // in red on the Blocked line (see unavailableLine).
   const xu = account.allowExtraUsage === true ? ', extra usage allowed' : '';
-  return `${marker} ${shown} ${paint.dim(`(${safeLine(account.type, 16)}, prio ${account.priority || 0}${xu})`)} ${status}${org}${sess}`;
+  // A last resort (accounts[].afterResets) reads as available like any other
+  // account; this says why it sits idle while the rest of the pool serves.
+  const ar = account.afterResets === true ? ', after resets' : '';
+  return `${marker} ${shown} ${paint.dim(`(${safeLine(account.type, 16)}, prio ${account.priority || 0}${xu}${ar})`)} ${status}${org}${sess}`;
+}
+
+// "3f2a1b9c → api-1, 9d0e4c11 → work" — each pinned session by the prefix the
+// activity view shows, and the account it is held on.
+/** @param {any[]} pins @param {any} paint */
+export function formatSessionPins(pins, paint) {
+  return pins.map((/** @type {any} */ p) => `${nameText(String(p?.session ?? ''))} → ${paint.cyan(nameText(String(p?.account ?? '')))}`).join(', ');
 }
 
 // "2 active / 3 known · distributing" — the running-sessions readout. While a
@@ -567,6 +1001,7 @@ function formatSessions(sessions, paint) {
   // different accounts for the same fleet, so an operator reading the line
   // needs to know which rule produced what they are looking at.
   if (sessions.mode === 'adaptive') mode = paint.green('adapting');
+  else if (sessions.mode === 'load') mode = paint.green('distributing by load');
   else if (sessions.distribute) mode = paint.green('distributing');
   else if (draining) mode = paint.yellow(`draining ${draining}`);
   else mode = paint.dim('single-account');
@@ -621,28 +1056,61 @@ function adaptiveFor(status, name) {
   return rows.find(r => r && typeof r === 'object' && nameText(r.name) === name) || null;
 }
 
+// The Codex quota windows a Codex account's adaptive score can come from. Codex
+// has no Claude family buckets, so its row names the window instead.
+const CODEX_WINDOW_LABELS = /** @type {Record<string, string>} */ ({ unified7d: 'weekly', unified5h: '5h' });
+
+// What an adaptive row says its score is measured against. A Codex row names its
+// own window ("codex weekly"); every other row names the Claude bucket, as it
+// always has. A row with no provider is an Anthropic one, from an older server.
+/** @param {any} a */
+function adaptiveLabel(a) {
+  if (a.provider !== 'codex') return bucketLabel(a.bucket);
+  return `codex ${CODEX_WINDOW_LABELS[a.window] || 'window'}`;
+}
+
+// The plan segment. A Codex account has no Claude multiplier, so its row names
+// the ChatGPT plan it reported, or says the plan is unknown when none was.
+/**
+ * @param {any} a
+ * @param {any} paint
+ */
+function adaptivePlan(a, paint) {
+  if (a.provider === 'codex') {
+    const plan = typeof a.planType === 'string' ? safeLine(a.planType, 32) : '';
+    return plan ? `plan ${plan}` : paint.dim('plan unknown');
+  }
+  return a.planWeight == null
+    ? paint.dim('plan unknown')
+    : `plan ${Number.isFinite(a.planWeight) ? a.planWeight : '?'}x`;
+}
+
 // "next · weight 62%  ·  3 sess / 1 inflight  ·  head 38.0% of 98%  ·  plan 20x
-//  ·  conc 6"
+//  ·  conc 6"; under scoring "pressure" the last three give way to "P 3.85e-6".
 //
 // `next` is the deterministic routing result. `weight` is the account's score
 // normalized across competitors, useful for explaining why it won without
 // misrepresenting the picker as a weighted random draw.
 function formatAdaptive(a, paint) {
   const parts = [];
-  const family = bucketLabel(a.bucket);
+  const family = adaptiveLabel(a);
   const prefix = a.next ? `${paint.green('next')} ${paint.dim('·')} ` : '';
   parts.push(a.weight == null
     // Every candidate scored zero: the whole tier is inside its reserve, so
     // there is no weight to report and saying "0%" everywhere would imply the
     // router had stopped, which it has not.
-    ? `${prefix}${paint.yellow(`weight n/a (all reserved, ${family})`)}`
+    ? `${prefix}${paint.yellow(`weight n/a (${a.scoring === 'pressure' ? 'all zero' : 'all reserved'}, ${family})`)}`
     : `${prefix}${paint.bold(`weight ${pct(a.weight, 0)} of ${family}`)}`);
   parts.push(`${num(a.sessions)} sess / ${num(a.inFlight)} inflight`);
-  parts.push(`head ${pct(a.headroom, 1)} of ${pct(a.threshold, 0)}`);
-  parts.push(a.planWeight == null
-    ? paint.dim('plan unknown')
-    : `plan ${Number.isFinite(a.planWeight) ? a.planWeight : '?'}x`);
-  parts.push(`conc ${num(a.concCap, 1)}`);
+  if (a.scoring === 'pressure') {
+    // The score is P over load: no head, plan weight or concurrency cap went into it.
+    parts.push(`P ${Number.isFinite(a.placementPressure) ? a.placementPressure.toExponential(2) : '?'}`);
+    if (Number.isFinite(a.fiveHourFactor)) parts.push(`5h room ${pct(a.fiveHourFactor, 0)}`);
+  } else {
+    parts.push(`head ${pct(a.headroom, 1)} of ${pct(a.threshold, 0)}`);
+    parts.push(adaptivePlan(a, paint));
+    parts.push(`conc ${num(a.concCap, 1)}`);
+  }
   const line = parts.join(paint.dim('  ·  '));
   return a.competing ? line : `${paint.dim('(not competing)')} ${line}`;
 }
@@ -650,6 +1118,7 @@ function formatAdaptive(a, paint) {
 function formatAccountStatus(account, now, paint) {
   const parts = [];
   if (account.disabled) parts.push(paint.gray('disabled'));
+  if (account.cordoned === true) parts.push(paint.yellow('cordoned'));
 
   const status = safeLine(account.status || 'unknown', 32) || 'unknown';
   const colored = status === 'active'
@@ -679,6 +1148,14 @@ function formatAccountStatus(account, now, paint) {
   const credentialAt = parseTs(account.credentialRejectedUntil);
   if (credentialAt && credentialAt > now) {
     parts.push(paint.yellow(`API key rejected (401), retry in ${formatDuration(credentialAt - now)}`));
+  }
+
+  // A credit hold can last weeks, so it names the date as well as the wait.
+  const billingAt = parseTs(account.billingRejectedUntil);
+  if (billingAt && billingAt > now) {
+    parts.push(paint.yellow(account.billingHold === 'credit'
+      ? `credit spent, held until ${new Date(billingAt).toISOString().slice(0, 16).replace('T', ' ')} UTC (in ${formatDuration(billingAt - now)})`
+      : `billing refused, retry in ${formatDuration(billingAt - now)}`));
   }
 
   return parts.join(' / ');
@@ -739,7 +1216,12 @@ function modelRoutingLine(account, thresholdFor, blocked, now, paint) {
   const sharedOver = overThreshold(q.unified5h, 'unified5h') || overCap(q.unified5h, 'unified5h')
     || overCap(q.unified7d, 'unified7d');
 
+  const credits = heldFamilyRefusals(account.familyRefusals, now);
   const cell = (label, bucketKey, reset) => {
+    // A plan that wants usage credits for the family cannot serve it either.
+    if (credits.has(label.toLowerCase())) {
+      return `${label} ${paint.red('⊘')}${paint.dim(' needs credits')}`;
+    }
     // The blocklist outranks quota: a blocked family cannot be served however
     // much headroom the account has, so it must not read ✓. Reporting quota
     // alone is what made a fully-blocked model look available.
@@ -814,7 +1296,9 @@ function quotaLines(account, now, paint) {
     if (showSessionRow(quota)) {
       lines.push(formatQuotaLine('Session', quota.unified5h, quota.unified5hReset, now, paint, cap('unified5h')));
     }
-    lines.push(formatQuotaLine('Weekly', quota.unified7d, quota.unified7dReset, now, paint, cap('unified7d')));
+    if (showWeeklyRow(quota)) {
+      lines.push(formatQuotaLine('Weekly', quota.unified7d, quota.unified7dReset, now, paint, cap('unified7d')));
+    }
     if (quota.unified7dSonnet != null) {
       lines.push(formatQuotaLine('Sonnet', quota.unified7dSonnet, quota.unified7dSonnetReset, now, paint, cap('unified7dSonnet')));
     }

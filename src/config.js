@@ -4,7 +4,7 @@ import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { resolveUpstreamProxy, setUpstreamProxy } from './upstream-proxy.js';
-import { ensureAccountIds } from './account-id.js';
+import { ensureAccountIds, accountIdsComplete } from './account-id.js';
 import { envVar, NAME, LEGACY_NAME } from './brand.js';
 
 export function getConfigPath() {
@@ -31,6 +31,25 @@ export function getStatePath() {
 }
 
 /**
+ * Path to the quota series behind the fleet forecast (a sibling of the state
+ * file, see quota-series.js). Kept out of the state file: it is the one piece
+ * of runtime state that grows with time, so it carries bounds of its own.
+ */
+export function getQuotaSeriesPath() {
+  const cfg = getConfigPath();
+  return cfg.endsWith('.json') ? cfg.replace(/\.json$/, '.quota-series.json') : cfg + '.quota-series';
+}
+
+/**
+ * Path to the usage history (a sibling of the config, see usage/db.js), named
+ * after it so two configs in one directory keep separate histories.
+ */
+export function getUsageDbPath() {
+  const cfg = getConfigPath();
+  return cfg.endsWith('.json') ? cfg.replace(/\.json$/, '.usage.db') : cfg + '.usage.db';
+}
+
+/**
  * Path to the crash log (a sibling of the config), where a fatal error is
  * recorded before the process exits.
  */
@@ -53,6 +72,48 @@ export async function saveState(state) {
 }
 
 /**
+ * One writer and at most one pending snapshot, read only when its write starts.
+ * Each caller waits for the batch containing its request, including final saves.
+ * @param {() => any} readState
+ * @param {{save?: (state: any) => Promise<void>, onError?: (err: any) => void}} [opts]
+ */
+export function createStatePersister(readState, { save = saveState, onError = () => {} } = {}) {
+  /** @typedef {{promise: Promise<void>, resolve: () => void}} Batch */
+  /** @type {Batch|null} */
+  let active = null;
+  /** @type {Batch|null} */
+  let pending = null;
+  /** @returns {Batch} */
+  const batch = () => {
+    let resolve = () => {};
+    /** @type {Promise<void>} */
+    const promise = new Promise(done => { resolve = done; });
+    return { promise, resolve };
+  };
+  /** @param {Batch} current */
+  const start = async current => {
+    active = current;
+    try { await save(readState()); }
+    catch (err) { onError(err); }
+    finally {
+      active = null;
+      current.resolve();
+      if (pending) {
+        const next = pending;
+        pending = null;
+        void start(next);
+      }
+    }
+  };
+  return () => {
+    if (active) return (pending ??= batch()).promise;
+    const current = batch();
+    void start(current);
+    return current.promise;
+  };
+}
+
+/**
  * Write a JSON document so that the file at `path` is, at every instant, either
  * the previous complete document or the new one.
  *
@@ -68,8 +129,12 @@ export async function saveState(state) {
  * "enforce 0600 on every save" behaviour of the old code holds: a config that
  * was once world-readable becomes 0600 on the next save, and the tokens are
  * never on disk under a looser mode even for an instant.
+ *
+ * `space` is JSON.stringify's indent: 2 for the hand-readable files, 0 for
+ * the quota series, whose thousands of rows would otherwise take a line per
+ * number.
  */
-export async function writeJsonAtomic(path, value) {
+export async function writeJsonAtomic(path, value, { space = 2 } = {}) {
   // A rename replaces the NAME, so a config that is a symlink (a dotfiles
   // checkout, say) would silently become a regular file where the old in-place
   // write followed the link. Resolve it first; a dangling or absent path is
@@ -80,7 +145,7 @@ export async function writeJsonAtomic(path, value) {
   try {
     const fh = await open(tmp, 'w', 0o600);
     try {
-      await fh.writeFile(JSON.stringify(value, null, 2) + '\n');
+      await fh.writeFile(JSON.stringify(value, null, space) + '\n');
       await fh.sync();
     } finally {
       await fh.close();
@@ -105,8 +170,11 @@ export function createDefaultConfig() {
     switchThreshold: 0.98,
     holdSeconds: 0,
     distributeSessions: false,
+    persistSessionAffinity: false,
     sessionTitles: { enabled: false, width: 18 },
     quotaBarPercent: false,
+    quotaBarStretch: true,
+    probeDisabledAccounts: false,
     accountSort: 'arranged',
     eventLogging: 'hide',
     defaultClientMode: 'mitm',
@@ -117,30 +185,42 @@ export function createDefaultConfig() {
     blockedModels: [],
     stripOverageHeaders: false,
     synthesizeQuotaHeaders: false,
+    poolQuotaHeaders: false,
     accounts: [],
   };
 }
 
-export async function loadConfig() {
+/**
+ * The config file, or null when there is none. `applyProxy: false` skips the
+ * egress proxy, for a command that only talks to the local server.
+ * @param {{ applyProxy?: boolean }} [opts]
+ */
+export async function loadConfig({ applyProxy = true } = {}) {
   const path = getConfigPath();
   try {
-    const config = JSON.parse(await readFile(path, 'utf-8'));
-    // A file with no `accounts` key is what an empty or hand-trimmed config
-    // looks like. Every reader treats the list as always present, and the first
-    // one to trip was the save path — so the failure arrived while writing,
-    // long after the read that could have explained it (#330). A missing list
-    // is an empty one.
-    if (!Array.isArray(config.accounts)) config.accounts = [];
-    // Everything downstream pairs config entries to running accounts by entry id,
-    // so a config written before the field existed — or edited by hand — is given
-    // ids here, before anything can read one. The next save persists them.
-    ensureAccountIds(config.accounts);
-    applyUpstreamProxy(config);
-    return config;
+    return configFromFile(JSON.parse(await readFile(path, 'utf-8')), { applyProxy });
   } catch (err) {
     if (err.code === 'ENOENT') return null;
     throw err;
   }
+}
+
+/** The config loadConfig hands out, made from the file's parsed contents.
+ * @param {any} config
+ * @param {{ applyProxy?: boolean }} [opts] */
+function configFromFile(config, { applyProxy = true } = {}) {
+  // A file with no `accounts` key is what an empty or hand-trimmed config
+  // looks like. Every reader treats the list as always present, and the first
+  // one to trip was the save path — so the failure arrived while writing,
+  // long after the read that could have explained it (#330). A missing list
+  // is an empty one.
+  if (!Array.isArray(config.accounts)) config.accounts = [];
+  // Everything downstream pairs config entries to running accounts by entry id,
+  // so a config written before the field existed — or edited by hand — is given
+  // ids here, before anything can read one. The next save persists them.
+  ensureAccountIds(config.accounts);
+  if (applyProxy) applyUpstreamProxy(config);
+  return config;
 }
 
 /**
@@ -193,7 +273,18 @@ export async function loadOrCreateConfig() {
 //
 //   path     <configPath>.lock
 //   acquire  open(O_CREAT|O_EXCL, 0600), then write {"pid":<pid>,"at":<ms epoch>}
-//   stale    the pid no longer alive, or `at` older than 10 s: unlink and retry
+//   stale    the pid no longer alive, or `at` older than 10 s: break it and retry.
+//            Breaking is serialised by a second exclusive file, `<lock>.steal`,
+//            and re-checks staleness while holding it, so two waiters that both
+//            judged the old lock stale cannot both unlink (the slower one would
+//            remove the fresh lock the faster one just took). A `.steal` file
+//            older than 10 s is a crashed breaker's and is removed. This
+//            narrows the race, it does not close it: a live holder past 10 s
+//            can release, and a third party can take the lock, between the
+//            re-judge and the unlink; with three or more waiters, removing a
+//            crashed guard races the same way. Only writers that honour the
+//            guard are excluded. A stale lock that cannot be removed (EPERM, a
+//            read-only mount) is waited on like a live one, never spun on.
 //   busy     poll every 25 ms while the holder is alive and turns keep changing
 //   release  unlink
 //
@@ -251,6 +342,34 @@ function lockIsStale(lockPath) {
   return Date.now() - at > LOCK_STALE_MS;
 }
 
+/** Break a stale lock. True when this caller attempted the break and should
+ * retry the acquire at once; false when another waiter holds the break guard
+ * (or the lock turned out live), so the caller should poll as for a busy lock.
+ * @param {string} lockPath
+ * @returns {Promise<boolean>} */
+async function breakStaleLock(lockPath) {
+  const guardPath = `${lockPath}.steal`;
+  try {
+    closeSync(openSync(guardPath, 'wx', 0o600));
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'EEXIST') {
+      // A breaker holds it for microseconds; one this old crashed holding it.
+      try { if (Date.now() - statSync(guardPath).mtimeMs > LOCK_STALE_MS) await unlink(guardPath); } catch { /* released under us */ }
+    }
+    return false;
+  }
+  try {
+    // Re-judge under the guard: the lock we saw may have been replaced since.
+    if (!lockIsStale(lockPath)) return false;
+    // Retry at once only if the lock is really gone; a stale lock we cannot
+    // remove (EPERM, EBUSY) must fall back to the wait budget, not spin.
+    try { await unlink(lockPath); } catch (err) { return /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT'; }
+    return true;
+  } finally {
+    await unlink(guardPath).catch(() => {});
+  }
+}
+
 /** True when the lock is ours; false when we gave up and proceed without it. */
 async function acquireConfigLock(lockPath) {
   const waitMs = lockWaitMs();
@@ -267,26 +386,16 @@ async function acquireConfigLock(lockPath) {
         return false;
       }
     }
-    if (lockIsStale(lockPath)) {
-      // A failed unlink must not spin. `continue` skips the poll below, so a
-      // lock we judge stale but cannot remove — EPERM, a read-only mount, an
-      // ACL, an NFS error — turned this into a busy loop that never yields and
-      // never reports anything, with the caller hanging forever on a save. Only
-      // retry immediately when the removal actually happened; otherwise fall
-      // through to the poll and the same-holder escape below, so the write
-      // eventually proceeds with a warning instead of never returning.
-      const removed = await unlink(lockPath).then(() => true, () => false);
-      if (removed) continue;
-    }
+    if (lockIsStale(lockPath) && await breakStaleLock(lockPath)) continue;
     const holder = lockHolder(lockPath);
     if (holder !== heldBy) {
       // The queue advanced: a new holder gets its own budget.
       heldBy = holder;
       heldSince = Date.now();
     } else if (Date.now() - heldSince > waitMs) {
-      // One holder, alive, past twice the staleness window without the stale
-      // rule firing: its clock disagrees with ours badly enough that waiting is
-      // no longer bounded by anything. Degrade rather than hang.
+      // One holder, alive (or stale but not removable), past the budget
+      // without the stale rule clearing it: waiting is no longer bounded by
+      // anything. Degrade rather than hang.
       console.error(`[TeamClaude] ${lockPath} is still held by another process after ${Date.now() - heldSince}ms; writing the config without it`);
       return false;
     }
@@ -296,7 +405,7 @@ async function acquireConfigLock(lockPath) {
 
 // One queue per lock path inside this process: same-process callers (the TUI
 // saving while a token refresh runs) would otherwise spin against their own
-// live lock file for the full 2 s.
+// live lock file for the whole per-holder budget.
 const lockQueues = new Map();
 
 /**
@@ -323,6 +432,8 @@ export function withConfigLock(configPath, fn) {
 
 export async function saveConfig(config) {
   const path = getConfigPath();
+  // Every row leaves with an id; see atomicConfigUpdate.
+  ensureAccountIds(config.accounts);
   // The proxy apiKey and every account's tokens live here: see writeJsonAtomic
   // for why this is not a plain writeFile.
   await withConfigLock(path, () => writeJsonAtomic(path, config));
@@ -340,7 +451,61 @@ export function atomicConfigUpdate(updater) {
   return withConfigLock(path, async () => {
     const config = await loadConfig() || createDefaultConfig();
     await updater(config);
+    // A row the updater added (a login, an API key, an import) is written with
+    // its id, minted here rather than by every reader. A row written without
+    // one is given a fresh id by each read: the running server pairs its token
+    // writes by id, so the id it minted on reload matched no row on disk, and
+    // the account's refreshed tokens were never saved (#564).
+    ensureAccountIds(config.accounts);
     await writeJsonAtomic(path, config);
     return config;
   });
+}
+
+/**
+ * loadConfig, with any entry id it had to mint written back to the file before
+ * the config is handed out. null when there is no file.
+ *
+ * For a reader that builds running accounts from what it loads: a running
+ * account keeps its entry's id, and every token write pairs it with its row by
+ * that id. A row the file holds without one (a hand edit, an older CLI) would
+ * get a different id on each read, and the account built from it would find no
+ * row to save to. Under the config lock, so no writer lands between the read
+ * and the write; a file that already carries every id is not rewritten.
+ */
+export function loadConfigPersistingIds() {
+  const path = getConfigPath();
+  return withConfigLock(path, async () => {
+    let raw;
+    try {
+      raw = JSON.parse(await readFile(path, 'utf-8'));
+    } catch (err) {
+      if (/** @type {any} */ (err).code === 'ENOENT') return null;
+      throw err;
+    }
+    const config = await loadConfig();
+    if (config && !accountIdsComplete(raw?.accounts)) await writeJsonAtomic(path, config);
+    return config;
+  });
+}
+
+/**
+ * loadConfigPersistingIds for a reader that usually has nothing to write. The
+ * file is read without the lock, and a read that carries every id is the copy
+ * handed out; only one that lacks an id goes to loadConfigPersistingIds, which
+ * reads again and writes the ids under the lock. Loading through
+ * loadConfigPersistingIds alone would take the lock on every run, and a command
+ * that writes nothing would wait out another writer's hold on it (the
+ * per-holder budget, and its warning). null when there is no file.
+ */
+export async function loadConfigEnsuringIds() {
+  let raw;
+  try {
+    raw = JSON.parse(await readFile(getConfigPath(), 'utf-8'));
+  } catch (err) {
+    if (/** @type {any} */ (err).code === 'ENOENT') return null;
+    throw err;
+  }
+  if (accountIdsComplete(raw?.accounts)) return configFromFile(raw);
+  return loadConfigPersistingIds();
 }
