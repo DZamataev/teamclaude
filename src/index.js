@@ -11,7 +11,7 @@ import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting } from './account-manager.js';
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
-import { createProxyServer, NO_USAGE_STORE, reloadedHeaderFlags, resolveAccountPin, SESSION_ID_SHAPE } from './server.js';
+import { createProxyServer, NO_USAGE_STORE, reloadedHeaderFlags, resolveAccountPin, resolveClientAuth, SESSION_ID_SHAPE } from './server.js';
 import { openUsageStore, startTicks, closeUsageStore } from './usage/db.js';
 import { createDrainState, resolveDrainTimeoutSeconds } from './drain.js';
 import { compactBeforeSwitchStatus } from './compact-before-switch.js';
@@ -2602,6 +2602,7 @@ async function clientCommand() {
     if (!name) clientUsageError('Expected a valid client name without control characters.');
     let key;
     let config;
+    /** @type {string|null} */
     let reloadKey = '';
     try {
       config = await atomicConfigUpdate((/** @type {any} */ disk) => {
@@ -2633,6 +2634,7 @@ async function clientCommand() {
     if (!name) clientUsageError('Expected a non-empty client name.');
     let removed = 0;
     let config;
+    /** @type {string|null} */
     let reloadKey = '';
     try {
       config = await atomicConfigUpdate((/** @type {any} */ disk) => {
@@ -2701,24 +2703,42 @@ function maskClientKey(key) {
   return `${key.slice(0, 5)}…${key.slice(-4)}`;
 }
 
-/** @param {any} config */
+/**
+ * The key to authenticate POST /teamclaude/reload with, judged the way the
+ * running server judges it (resolveClientAuth: a clientKeys entry wins over the
+ * shared key and the first match wins), so a value that resolves to an
+ * inference-scoped entry is never chosen, even when it is also proxy.apiKey.
+ * '' when no key is configured (the gate is open); null when keys are
+ * configured but none of them reaches the control plane.
+ * @param {any} config
+ * @returns {string|null}
+ */
 function reloadCredential(config) {
-  if (typeof config.proxy?.apiKey === 'string' && config.proxy.apiKey) return config.proxy.apiKey;
-  // Only a key the server reads as full scope may POST /teamclaude/reload: any
-  // other scope value is treated as inference-only and refused the control plane.
-  return usableConfiguredClients(config.proxy?.clientKeys)
-    .find(entry => entry.scope === undefined || entry.scope === 'full')?.key || '';
+  const proxy = config.proxy;
+  if (resolveClientAuth(proxy, undefined).ok) return '';
+  const candidates = [proxy?.apiKey, ...usableConfiguredClients(proxy?.clientKeys).map(entry => entry.key)];
+  for (const key of candidates) {
+    if (typeof key !== 'string' || !key) continue;
+    const auth = resolveClientAuth(proxy, key);
+    if (auth.ok && auth.scope !== 'inference') return key;
+  }
+  return null;
 }
 
 /**
  * @param {any} config
- * @param {string} apiKey
+ * @param {string|null} apiKey  reloadCredential's answer
  */
 async function notifyClientMutation(config, apiKey) {
   try {
-    await notifyRunningServer(config, { strict: true, apiKey });
+    // With no full key the request goes keyless: a server that trusts loopback
+    // (the default) still takes it from this machine as the operator's.
+    await notifyRunningServer(config, { strict: true, apiKey: apiKey ?? '' });
   } catch (/** @type {any} */ err) {
-    console.error(`Client configuration was saved, but the running server was not reloaded: ${err.message}`);
+    const why = apiKey === null
+      ? 'no configured key may reach the control plane (proxy.apiKey is unset or itself a client key scoped to inference, and every client key is scoped to inference), and the server refused a keyless reload. Restart the server, or add a full-scope key'
+      : err.message;
+    console.error(`Client configuration was saved, but the running server was not reloaded: ${why}`);
     process.exit(1);
   }
 }

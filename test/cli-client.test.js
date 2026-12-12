@@ -275,6 +275,59 @@ test('client add authenticates reload with an existing client key when there is 
   assert.equal(seenKey, 'existing-key');
 });
 
+// The server resolves a presented key clientKeys-first, first match wins, so a
+// value an inference entry shares — with proxy.apiKey, or with a later full
+// entry — authenticates as inference and is refused /teamclaude/reload.
+for (const [label, apiKey, clientKeys] of [
+  ['shared with proxy.apiKey', 'dup-key', [
+    { name: 'agent', key: 'dup-key', scope: 'inference' },
+    { name: 'ops', key: 'full-key' },
+  ]],
+  ['shared by an earlier inference entry and a later full one', null, [
+    { name: 'agent', key: 'dup-key', scope: 'inference' },
+    { name: 'ops-old', key: 'dup-key', scope: 'full' },
+    { name: 'ops', key: 'full-key' },
+  ]],
+]) {
+  test(`client add reloads with a key the server reads as full scope (a value ${label})`, async t => {
+    let seenKey = null;
+    const server = http.createServer((req, res) => {
+      seenKey = req.headers['x-api-key'];
+      res.writeHead(seenKey === 'full-key' ? 200 : 403, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const configPath = await writeConfig({ port: server.address().port, apiKey, clientKeys });
+
+    const res = await runCli(configPath, ['client', 'add', 'new-client']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(seenKey, 'full-key');
+  });
+}
+
+test('client add says so plainly when no configured key may reload the server', async t => {
+  let seenKey = null;
+  const server = http.createServer((req, res) => {
+    seenKey = req.headers['x-api-key'];
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Invalid proxy API key' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const configPath = await writeConfig({
+    port: server.address().port,
+    apiKey: 'dup-key',
+    clientKeys: [{ name: 'agent', key: 'dup-key', scope: 'inference' }],
+  });
+
+  const res = await runCli(configPath, ['client', 'add', 'new-client']);
+  assert.equal(res.code, 1);
+  assert.equal(seenKey, '', 'no inference key is presented to the control plane');
+  assert.match(res.stderr, /saved, but the running server was not reloaded: no configured key may reach the control plane/);
+  assert.equal((await readProxy(configPath)).clientKeys.length, 2, 'the mutation itself landed');
+});
+
 test('client mutation reports a running server reload failure', async t => {
   const server = http.createServer((_req, res) => {
     res.writeHead(500, { 'content-type': 'application/json' });
