@@ -1048,7 +1048,9 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // the /teamrouter alias is refused too. The dashboard page is served above
       // the gate, and the data plane is not a control route, so both stay open;
       // so does the quota read (isQuotaRead), which answers it the aggregate only.
-      if (auth.scope === 'inference' && isControlPath(classificationPath(req.url || '')) && !isQuotaRead(req)) {
+      // The CLIProxyAPI management API (`/v0/management/`) lists account names,
+      // emails and per-account quota, so it is refused too, on or off.
+      if (auth.scope === 'inference' && (cliproxyPath || isControlPath(classificationPath(req.url || ''))) && !isQuotaRead(req)) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'a client key scoped to inference cannot reach the control plane' }));
         return;

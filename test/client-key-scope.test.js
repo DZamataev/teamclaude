@@ -46,12 +46,13 @@ function listen(server) {
 
 // A raw request, so the path reaches the wire exactly as written: fetch would
 // normalise some of the spellings these tests depend on.
-function send(port, { method = 'GET', path, key, body } = {}) {
+function send(port, { method = 'GET', path, key, body, headers: extra = {} } = {}) {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const headers = {
       ...(key ? { 'x-api-key': key } : {}),
       ...(payload === undefined ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }),
+      ...extra,
     };
     const req = http.request({ host: '127.0.0.1', port, method, path, headers }, (res) => {
       let text = '';
@@ -253,4 +254,46 @@ test('a typo as the only key does not open the gate, and is refused control rout
       assert.deepEqual(hits, ['/v1/messages'], 'only the data-plane request reached upstream');
     }, { apiKey: undefined, trustLoopback: false, clientKeys: [{ name: 'typo', key: 'typo-key', scope: 'inferance' }] });
   } finally { console.error = orig; }
+});
+
+// The CLIProxyAPI management API (proxy.cliproxyApi) lists account names,
+// emails and per-account quota, so an inference key is refused it however it
+// presents itself; a full key keeps it. Refused on or off, as a control route is.
+// The fixture's one account is an API key, which this API does not list, so
+// api-call reaching its route answers "no account with that auth_index".
+const CLIPROXY_READS = [
+  ['GET', '/v0/management/auth-files', undefined, 200],
+  ['GET', '/v0/%6danagement/auth-files', undefined, 200],
+  ['POST', '/v0/management/api-call', { method: 'GET', url: 'https://api.anthropic.com/api/oauth/usage', auth_index: 'x' }, 404],
+];
+const PRESENTATIONS = {
+  'x-api-key': (key) => ({ key }),
+  bearer: (key) => ({ headers: { authorization: `Bearer ${key}` } }),
+  'x-management-key': (key) => ({ headers: { 'x-management-key': key } }),
+};
+
+test('an inference key is refused the CLIProxyAPI management API, a full key is served', async () => {
+  await withProxy(async ({ port, hits }) => {
+    for (const [method, path, body, servedStatus] of CLIPROXY_READS) {
+      for (const [how, present] of Object.entries(PRESENTATIONS)) {
+        const refused = await send(port, { method, path, body, ...present(SCOPED_KEY) });
+        assert.equal(refused.status, 403, `${how} ${method} ${path}`);
+        assert.match(JSON.parse(refused.text).error, /scoped to inference/, `${how} ${method} ${path}`);
+        const served = await send(port, { method, path, body, ...present(FULL_KEY) });
+        assert.equal(served.status, servedStatus, `full key, ${how} ${method} ${path}: ${served.text}`);
+        assert.doesNotMatch(served.text, /scoped to inference/);
+      }
+    }
+    assert.deepEqual(hits, []);
+  }, { cliproxyApi: 'read' });
+});
+
+test('with the CLIProxyAPI management API off, it is still a 404 for every other key', async () => {
+  await withProxy(async ({ port, hits }) => {
+    for (const key of [FULL_KEY, SHARED_KEY]) {
+      assert.equal((await send(port, { path: '/v0/management/auth-files', headers: { authorization: `Bearer ${key}` } })).status, 404, key);
+    }
+    assert.equal((await send(port, { path: '/v0/management/auth-files', key: SCOPED_KEY })).status, 403);
+    assert.deepEqual(hits, []);
+  });
 });
