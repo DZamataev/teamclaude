@@ -109,12 +109,12 @@ function deployStatusKey(proxy) {
 /**
  * @param {any} config
  * @param {typeof fetch} [fetchImpl]
- * @returns {Promise<boolean>}
+ * @returns {Promise<number | null>} the `server.pid` of a healthy payload
  */
 async function probeProxyHealth(config, fetchImpl = fetch) {
   const proxy = config?.proxy;
   const port = Number(proxy?.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   // Dial where the unit binds. A wildcard is not an address; loopback is.
   const configured = typeof proxy?.host === 'string' && proxy.host ? proxy.host : '127.0.0.1';
   const host = configured === '0.0.0.0' || configured === '::' ? '127.0.0.1' : configured;
@@ -126,13 +126,36 @@ async function probeProxyHealth(config, fetchImpl = fetch) {
   try {
     const response = await fetchImpl(`http://${authority}:${port}/teamclaude/status`, {
       headers,
+      // The readiness answer must come from the listener we configured, not
+      // a redirect to another host.
+      redirect: 'error',
       signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS),
     });
-    if (!response.ok) return false;
-    return isReadyStatus(await response.json());
+    if (!response.ok) return null;
+    const payload = await response.json();
+    return isReadyStatus(payload) ? payload.server.pid : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** @param {any} error */
+function isUnknownServiceState(error) {
+  return error?.code === 'SERVICE_STATE_UNKNOWN';
+}
+
+/**
+ * An unknown systemd state must not start a rollback: the original job may
+ * still complete, and changing the links under it would make it worse.
+ * @param {any} error
+ */
+function unknownStateFailure(error) {
+  return new Error(
+    `${error.message}. The release links were left as they are (not rolled back automatically). ` +
+    'Check the service with `systemctl status teamclaude`, then either run `systemctl restart teamclaude` or ' +
+    'restore the previous links and restart as described in docs/deployment.md.',
+    { cause: error },
+  );
 }
 
 /**
@@ -298,26 +321,51 @@ export function createDeployManager(dependencies = {}) {
     };
   }
 
+  /** @param {string} output @returns {Record<string, string>} */
+  function parseSystemdState(output) {
+    /** @type {Record<string, string>} */
+    const values = {};
+    for (const line of output.split('\n')) {
+      const separator = line.indexOf('=');
+      if (separator > 0) values[line.slice(0, separator)] = line.slice(separator + 1);
+    }
+    return values;
+  }
+
   /**
-   * A scope is not a child of systemd-run, so a timeout has to stop it through
-   * the manager. Wait for it to drain before the home goes away: a worker that
-   * outlives the kill would keep running beside the live proxy without one.
+   * A scope is not a child of systemd-run, so a timeout or an early runner
+   * death has to stop it through the manager. A missing scope answers with
+   * `inactive` and no job; a failed probe says nothing and is retried. The kill
+   * is retried on every round while the scope still exists.
    * @param {string} unit
+   * @returns {Promise<{ verified: boolean, detail: string }>}
    */
   async function stopCandidateScope(unit) {
-    run('systemctl', ['kill', '--signal=KILL', unit], { timeoutMs: 10_000 });
     const deadline = Date.now() + 15_000;
-    let state = '';
+    /** @type {Record<string, string>} */
+    let state = {};
+    let lastError = '';
     for (let attempt = 0; attempt < 15 && Date.now() < deadline; attempt += 1) {
-      const result = run('systemctl', ['show', '-p', 'ActiveState', '--value', unit], { timeoutMs: 2_000 });
-      state = String(result?.stdout ?? '').trim();
-      // A failed probe (for example a D-Bus timeout under memory pressure) says
-      // nothing about the scope; keep polling. Only a successful show can prove
-      // the scope is gone.
-      if (!commandFailed(result) && (state === '' || state === 'inactive' || state === 'failed')) return;
+      const shown = run('systemctl', ['show', '-p', 'ActiveState,SubState,Job', unit], { timeoutMs: 2_000 });
+      if (shown.code === 0) {
+        state = parseSystemdState(String(shown.stdout ?? ''));
+        const gone = !state.Job
+          && (state.ActiveState === undefined || state.ActiveState === ''
+            || state.ActiveState === 'inactive' || state.ActiveState === 'failed');
+        if (gone) return { verified: true, detail: 'inactive' };
+      } else {
+        lastError = String(shown.stderr || shown.stdout || `exit ${shown.code}`).trim();
+      }
+      const killed = run('systemctl', ['kill', '--signal=KILL', unit], { timeoutMs: 10_000 });
+      if (killed.code !== 0) {
+        lastError = String(killed.stderr || killed.stdout || `exit ${killed.code}`).trim();
+      }
       if (attempt < 14 && Date.now() < deadline) await sleep(1_000);
     }
-    warn(`teamclaude deploy: candidate scope ${unit} is still ${state || 'active'} after 15s`);
+    const detail = state.ActiveState
+      ? `${state.ActiveState}/${state.SubState || 'unknown'}${state.Job ? ', job pending' : ''}`
+      : (lastError || 'no successful status probe');
+    return { verified: false, detail };
   }
 
   const runCandidateTests = dependencies.runCandidateTests || (async (/** @type {{ path: string }} */ candidate, /** @type {string} */ nodePath) => {
@@ -331,6 +379,8 @@ export function createDeployManager(dependencies = {}) {
     // mkdtemp owns the directory exclusively: a timestamp alone would let two
     // runs, or a leftover directory, share one home.
     const home = await fs.mkdtemp(join(candidateBaseDir, 'teamclaude-candidate-'));
+    /** @type {{ verified: boolean, detail: string }} */
+    let teardown = { verified: true, detail: 'not managed' };
     try {
       await fs.chmod(home, 0o700);
       const argv = candidateTestArgv(candidate);
@@ -361,24 +411,44 @@ export function createDeployManager(dependencies = {}) {
         commandArgv = ['-n', String(CANDIDATE_NICE), nodePath, ...argv];
         log('teamclaude deploy: running candidate tests with nice only');
       }
-      const result = run(command, commandArgv, {
-        cwd: candidate.path,
-        timeoutMs: SUITE_TIMEOUT_MS,
-        stdio: 'inherit',
-        env: candidateEnv(home),
-        // A preload can install a SIGTERM handler and keep the runner alive past
-        // the deadline; kill it outright. A timeout is a failure even when the
-        // runner afterwards reports exit code 0.
-        killSignal: 'SIGKILL',
-      });
-      // The launcher can exit while workers it started are still alive (an
-      // OOM-killed runner is the common case), so tear the managed scope down
-      // on every outcome — including success — before the home is removed.
-      if (managed) await stopCandidateScope(unit);
+      /** @type {any} */
+      let result;
+      /** @type {any} */
+      let runError = null;
+      try {
+        result = run(command, commandArgv, {
+          cwd: candidate.path,
+          timeoutMs: SUITE_TIMEOUT_MS,
+          stdio: 'inherit',
+          env: candidateEnv(home),
+          // A preload can install a SIGTERM handler and keep the runner alive past
+          // the deadline; kill it outright. A timeout is a failure even when the
+          // runner afterwards reports exit code 0.
+          killSignal: 'SIGKILL',
+        });
+      } catch (/** @type {any} */ error) {
+        runError = error;
+      } finally {
+        // The launcher can exit while workers it started are still alive (an
+        // OOM-killed runner is the common case), and a throwing runner must not
+        // skip cleanup. Tear the scope down on every outcome.
+        if (managed) teardown = await stopCandidateScope(unit);
+      }
+      if (!teardown.verified) {
+        const outcome = runError ? `the runner failed: ${runError.message}`
+          : result?.timedOut ? 'the runner timed out'
+            : commandFailed(result) ? `the runner exited ${result?.code ?? result?.status ?? 'unknown'}`
+              : 'the runner exited 0';
+        throw new Error(
+          `candidate test scope ${unit} could not be verified stopped (${teardown.detail}); ` +
+          `the temporary home was kept at ${home} (${outcome})`,
+        );
+      }
+      if (runError) throw runError;
       if (result?.timedOut) throw new Error('candidate tests timed out');
       if (commandFailed(result)) throw new Error(`candidate tests exited ${result?.code ?? result?.status ?? 'unknown'}`);
     } finally {
-      await fs.rm(home, { recursive: true, force: true });
+      if (teardown.verified) await fs.rm(home, { recursive: true, force: true });
     }
   });
 
@@ -417,11 +487,28 @@ export function createDeployManager(dependencies = {}) {
     return { config, bootstrap };
   }
 
-  /** @param {any} metadata */
-  async function waitForHealth(metadata) {
+  /**
+   * @param {any} metadata
+   * @param {number|null} [previousMainPid]
+   */
+  async function waitForHealth(metadata, previousMainPid = null) {
     for (let attempt = 1; attempt <= HEALTH_ATTEMPTS; attempt += 1) {
       const serviceState = await service.status();
-      if (serviceState.running && await checkHealth(metadata)) return serviceState;
+      if (serviceState.running) {
+        const httpPid = await checkHealth(metadata);
+        if (httpPid) {
+          if (layout.platform === 'linux') {
+            const mainPid = await service.mainPid();
+            const fresh = Number.isInteger(mainPid) && mainPid > 0
+              && mainPid !== previousMainPid
+              && mainPid === httpPid;
+            if (fresh) return serviceState;
+          } else {
+            // launchd identity is parked with macOS; the HTTP answer is enough.
+            return serviceState;
+          }
+        }
+      }
       if (attempt < HEALTH_ATTEMPTS) await sleep(HEALTH_INTERVAL_MS);
     }
     throw new Error(`deployment did not become healthy after ${HEALTH_ATTEMPTS} attempts`);
@@ -458,9 +545,11 @@ export function createDeployManager(dependencies = {}) {
   async function restoreRuntime(selection, metadata, candidateError) {
     try {
       await store.restoreSelection(selection);
+      const previousMainPid = await service.mainPid();
       await service.restart();
-      await waitForHealth(metadata);
+      await waitForHealth(metadata, previousMainPid);
     } catch (rollbackError) {
+      if (isUnknownServiceState(rollbackError)) throw unknownStateFailure(rollbackError);
       throw rollbackAggregate(candidateError, rollbackError);
     }
     throw candidateError;
@@ -599,9 +688,11 @@ export function createDeployManager(dependencies = {}) {
     const originalSelection = await store.readSelection();
     await store.activate(candidate.path);
     try {
+      const previousMainPid = await service.mainPid();
       await service.restart();
-      await waitForHealth(metadata);
+      await waitForHealth(metadata, previousMainPid);
     } catch (/** @type {any} */ candidateError) {
+      if (isUnknownServiceState(candidateError)) throw unknownStateFailure(candidateError);
       return restoreRuntime(originalSelection, metadata, candidateError);
     }
     await writeDeployment(layout, { ...metadata, requestedRef: ref });
@@ -620,9 +711,11 @@ export function createDeployManager(dependencies = {}) {
     const originalSelection = await store.readSelection();
     const selection = await store.swapForRollback();
     try {
+      const previousMainPid = await service.mainPid();
       await service.restart();
-      await waitForHealth(metadata);
+      await waitForHealth(metadata, previousMainPid);
     } catch (/** @type {any} */ candidateError) {
+      if (isUnknownServiceState(candidateError)) throw unknownStateFailure(candidateError);
       return restoreRuntime(originalSelection, metadata, candidateError);
     }
     return { ok: true, current: selection.current, previous: selection.previous };
@@ -630,8 +723,14 @@ export function createDeployManager(dependencies = {}) {
 
   async function restart() {
     const metadata = await requireMetadata();
-    await service.restart();
-    await waitForHealth(metadata);
+    try {
+      const previousMainPid = await service.mainPid();
+      await service.restart();
+      await waitForHealth(metadata, previousMainPid);
+    } catch (/** @type {any} */ error) {
+      if (isUnknownServiceState(error)) throw unknownStateFailure(error);
+      throw error;
+    }
     return { ok: true };
   }
 

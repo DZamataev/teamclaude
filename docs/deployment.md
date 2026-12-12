@@ -76,6 +76,17 @@ never activates the candidate. A failed restart or health check restores the
 exact previous `current`/`previous` pair, restarts it, and verifies the restored
 application.
 
+The exception is an unknown systemd state. If a stop or restart cannot establish
+a final state within the 60-second follow-up, the deploy fails **without**
+rolling the links back: the original job may still complete, and changing the
+links under it would make that worse. The error names the service and the manual
+steps: run `systemctl status teamclaude`, then either `systemctl restart
+teamclaude` or the relink-and-restart recovery below.
+
+If a candidate scope cannot be verified stopped, the deploy fails **before**
+activation even when the suite passed, and keeps the temporary home for
+inspection; its path is in the error.
+
 The suite runs beside the live proxy, so it is isolated from it. Its environment
 is built rather than inherited: `PATH`, `LANG`, `LC_ALL`, and a fresh private
 home (`HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`,
@@ -90,8 +101,11 @@ transient `teamclaude-candidate-<id>.scope` capped by `MemoryMax=800M`,
 `MemorySwapMax=512M`, and `CPUWeight=20`, with `oom_score_adj=500` and
 `nice 19`. A timeout fails the deploy and kills the whole scope, waiting up to
 15 seconds for it to become inactive before the home is removed; the managed
-scope is torn down after every candidate run, including a nonzero exit, so
-workers left by an early runner exit do not survive. The 800M cap
+scope is torn down after every candidate run, including a nonzero exit and a
+runner that throws, so workers left by an early runner exit do not survive. The
+kill is retried while the scope still exists, and a missing or already collected
+scope counts as stopped. If cleanup cannot be verified, the home is kept and the
+deploy stops before activation. The 800M cap
 was calibrated on a 957 MB / 1 vCPU replica, where the candidate suite's tree
 peaked at ~580 MiB summed RSS, plus 30% margin. Another host can override it for
 one deploy with `TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX` /
@@ -132,7 +146,14 @@ NVM installation is supported. It sets `TimeoutStopSec=75`, matching the
 application's drain plus token barrier and final flush. The deploy command waits
 up to 120 seconds for a stop or restart; if that call times out it follows the
 systemd job to its final state before deciding whether to roll back, rather than
-racing the still-pending restart.
+racing the still-pending restart. If the state still cannot be established, the
+deploy fails without rolling back, as described above.
+
+`TimeoutStopSec=75` belongs to the Git deployment's unit only; `teamclaude
+service install` does not write it. Deploying a new release does not rewrite an
+already installed unit, so an existing install needs a drop-in
+(`systemctl edit teamclaude`) or a rerun of `teamclaude deploy install` to pick
+up this and future unit settings.
 
 Useful checks are:
 
@@ -290,6 +311,30 @@ Inspect recent logs without following:
 ```bash
 teamclaude deploy logs --lines 100 --no-follow
 ```
+
+### Recovering from an unknown systemd state
+
+A deploy that reports `state unknown` deliberately left `current` and
+`previous` unchanged: the original systemd job may still complete. Check the
+unit, then either let the restart finish:
+
+```bash
+systemctl status teamclaude
+systemctl restart teamclaude
+```
+
+or, if the service does not come up, relink the known-good releases and restart
+(the manual restore from the rollout runbook):
+
+```bash
+ln -sfn "$CUR0"  /opt/teamclaude/current.restore  && mv -Tf /opt/teamclaude/current.restore  /opt/teamclaude/current
+ln -sfn "$PREV0" /opt/teamclaude/previous.restore && mv -Tf /opt/teamclaude/previous.restore /opt/teamclaude/previous
+systemctl restart teamclaude
+```
+
+`$CUR0` and `$PREV0` are the release paths recorded before the deploy; verify
+with `readlink /proc/$(systemctl show -p MainPID --value teamclaude)/cwd` and
+`teamclaude status` afterwards.
 
 Inspect available refs directly when resolution fails:
 

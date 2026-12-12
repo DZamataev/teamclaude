@@ -14,6 +14,18 @@ export const SYSTEMD_STOP_TIMEOUT_SECONDS = 75;
 export const SYSTEMD_COMMAND_TIMEOUT_MS = (SYSTEMD_STOP_TIMEOUT_SECONDS + 45) * 1_000;
 const SYSTEMD_SETTLE_TIMEOUT_MS = 60_000;
 const SYSTEMD_SETTLE_POLL_MS = 500;
+const SYSTEMD_SETTLE_ATTEMPTS = SYSTEMD_SETTLE_TIMEOUT_MS / SYSTEMD_SETTLE_POLL_MS;
+
+// A stop/restart whose final state could not be established. The links must not
+// be rolled back on this: the original job may still complete.
+export class ServiceStateUnknownError extends Error {
+  /** @param {string} message */
+  constructor(message) {
+    super(message);
+    this.name = 'ServiceStateUnknownError';
+    this.code = 'SERVICE_STATE_UNKNOWN';
+  }
+}
 
 /**
  * @param {string} command
@@ -172,10 +184,12 @@ export function createDeployServiceAdapter({
   /**
    * A timed-out `systemctl stop`/`restart` leaves the job running. Follow it to
    * completion instead of reporting failure while systemd is still acting.
+   * `Restart=always` can sample `activating/auto-restart` with no queued job
+   * between attempts, which is not a final state.
    * @param {string[]} argv
-   * @param {(state: Record<string, string>) => boolean} healthy
+   * @param {(state: Record<string, string>) => 'healthy' | 'failed' | 'pending'} classify
    */
-  async function settleSystemdJob(argv, healthy) {
+  async function settleSystemdJob(argv, classify) {
     const result = run('systemctl', argv, { timeoutMs: SYSTEMD_COMMAND_TIMEOUT_MS });
     if (result.code === 0) return result;
     if (!result.timedOut) {
@@ -185,20 +199,43 @@ export function createDeployServiceAdapter({
     const deadline = Date.now() + SYSTEMD_SETTLE_TIMEOUT_MS;
     /** @type {Record<string, string>} */
     let state = {};
-    while (Date.now() < deadline) {
+    for (let attempt = 0; attempt < SYSTEMD_SETTLE_ATTEMPTS && Date.now() < deadline; attempt += 1) {
       const shown = run('systemctl', ['show', '-p', 'ActiveState,SubState,Job', UNIT_NAME], { timeoutMs: 5_000 });
       if (shown.code === 0) {
         state = parseSystemdShow(shown.stdout);
         if (!state.Job) {
-          if (healthy(state)) return result;
-          break;
+          const outcome = classify(state);
+          if (outcome === 'healthy') return result;
+          if (outcome === 'failed') {
+            throw new Error(
+              `systemctl ${argv[0]} ${UNIT_NAME} failed; final state ${state.ActiveState || 'unknown'}/${state.SubState || 'unknown'}`,
+            );
+          }
         }
       }
       await sleep(SYSTEMD_SETTLE_POLL_MS);
     }
-    throw new Error(
-      `systemctl ${argv[0]} ${UNIT_NAME} timed out; final state ${state.ActiveState || 'unknown'}/${state.SubState || 'unknown'}`,
+    const last = state.ActiveState
+      ? `last ${state.ActiveState}/${state.SubState || 'unknown'}${state.Job ? ', job pending' : ''}`
+      : 'no successful status probe';
+    throw new ServiceStateUnknownError(
+      `systemctl ${argv[0]} ${UNIT_NAME}: state unknown after 60s (${last})`,
     );
+  }
+
+  /** @param {Record<string, string>} state @returns {'healthy' | 'failed' | 'pending'} */
+  function stopState(state) {
+    if (state.ActiveState === 'inactive' || state.ActiveState === 'failed') return 'healthy';
+    // A stop that finished with the unit running again is a known failure.
+    if (state.ActiveState === 'active') return 'failed';
+    return 'pending';
+  }
+
+  /** @param {Record<string, string>} state @returns {'healthy' | 'failed' | 'pending'} */
+  function restartState(state) {
+    if (state.ActiveState === 'active' && state.SubState === 'running') return 'healthy';
+    if (state.ActiveState === 'failed' || state.ActiveState === 'inactive') return 'failed';
+    return 'pending';
   }
 
   /** @param {string} path */
@@ -320,10 +357,7 @@ export function createDeployServiceAdapter({
 
   async function stop() {
     if (layout.kind === 'systemd') {
-      await settleSystemdJob(
-        ['stop', UNIT_NAME],
-        state => state.ActiveState === 'inactive' || state.ActiveState === 'failed',
-      );
+      await settleSystemdJob(['stop', UNIT_NAME], stopState);
       return;
     }
     const result = run('launchctl', ['bootout', serviceTarget]);
@@ -350,10 +384,18 @@ export function createDeployServiceAdapter({
 
   async function restart() {
     if (layout.kind === 'systemd') {
-      await settleSystemdJob(['restart', UNIT_NAME], state => state.ActiveState === 'active');
+      await settleSystemdJob(['restart', UNIT_NAME], restartState);
       return;
     }
     checked('launchctl', ['kickstart', '-k', serviceTarget]);
+  }
+
+  async function mainPid() {
+    if (layout.kind !== 'systemd') return null;
+    const result = run('systemctl', ['show', '-p', 'MainPID', '--value', UNIT_NAME], { timeoutMs: 10_000 });
+    if (result.code !== 0) return null;
+    const pid = Number(result.stdout.trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
   }
 
   async function removeOwnedDefinition() {
@@ -408,5 +450,6 @@ export function createDeployServiceAdapter({
     restart,
     status,
     logs,
+    mainPid,
   };
 }
