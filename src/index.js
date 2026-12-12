@@ -1324,15 +1324,12 @@ async function serverCommand() {
     } else {
       server.closeAllConnections?.();
     }
-    const { idle, granting } = await settleTokensForShutdown({
+    const { idle } = await settleTokensForShutdown({
       accountManager, writer: tokenWriter, deadline,
       drainMs: drainSeconds === null ? null : drainSeconds * 1000,
       waitForIdle: (ms) => drain.waitForIdle(ms),
     });
     if (idle === false) console.log(`[TeamClaude] Drain deadline reached with ${drain.status().inFlight} request(s) still in flight; exiting`);
-    for (const account of granting) {
-      console.error(`[TeamClaude] A token renewal for "${safeLine(account.name, 64)}" was still running at exit; if upstream rotated the token, the account may need: teamclaude login`);
-    }
     // The requests that finished while draining moved quota and usage
     // counters after the save above, and the periodic save is already off.
     // These two get at least a second even when the barrier spent the budget:
