@@ -634,3 +634,43 @@ test('a failed owner-record write leaves neither temp file nor lock', async () =
     assert.deepEqual(await readdir(dir), ['teamclaude.json']);
   });
 });
+
+// CR-7: a dangling symlink at the lock path exists as an entry, but reading it
+// says ENOENT. Taken for "released", that sent the acquirer straight back into
+// the collision: a synchronous loop that never yielded and never reached the
+// budget. It is waited on like any holder that cannot be judged, polled with a
+// yield, and written around once the budget runs out.
+test('a dangling symlink at the lock path is waited on with a yield, then written around', async () => {
+  await withConfigDir(async ({ dir, cfg, path, lockPath }) => {
+    const { symlinkSync, readlinkSync } = await import('node:fs');
+    symlinkSync(join(dir, 'gone-target'), lockPath);
+    const fs = (await import('node:fs')).default;
+    const { syncBuiltinESMExports } = await import('node:module');
+    const realLink = fs.linkSync;
+    let attempts = 0;
+    mock.method(fs, 'linkSync', (/** @type {any} */ src, /** @type {any} */ dst) => {
+      attempts += 1;
+      // A spin would never return to the event loop; cut it off so the test fails instead of hanging.
+      if (attempts > 200) throw Object.assign(new Error('spinning'), { code: 'ESPIN' });
+      return realLink(src, dst);
+    });
+    syncBuiltinESMExports();
+    let ticks = 0;
+    const ticker = setInterval(() => { ticks += 1; }, 1);
+    const { warnings, restore } = captureBypassWarnings();
+    try {
+      await cfg.saveConfig({ fresh: true });
+    } finally {
+      clearInterval(ticker);
+      restore();
+      mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.ok(attempts < 50, `polled, not spun (${attempts} attempts)`);
+    assert.ok(ticks > 0, 'the event loop ran while it waited');
+    assert.equal(warnings.length, 1, warnings.join('\n'));
+    assert.match(warnings[0], /is still held by another process after \d+ms; writing the config without it \(no owner pid recorded in it\)/);
+    assert.deepEqual(await readJson(path), { fresh: true });
+    assert.equal(readlinkSync(lockPath), join(dir, 'gone-target'), 'the entry was left alone');
+  }, { lockWaitMs: 100 });
+});

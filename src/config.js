@@ -1,5 +1,5 @@
 import { readFile, open, mkdir, chmod, rename, unlink, realpath } from 'node:fs/promises';
-import { openSync, closeSync, readFileSync, writeFileSync, linkSync, statSync, existsSync, unlinkSync } from 'node:fs';
+import { openSync, closeSync, readFileSync, writeFileSync, linkSync, lstatSync, statSync, existsSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -437,9 +437,14 @@ function judgeLockFile(path) {
   try {
     text = readFileSync(path, 'utf8');
   } catch (err) {
-    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') return null;
-    // A directory or a file we may not read cannot be judged; a lock path that
-    // is a non-empty directory reads as garbled below, so try its age.
+    // ENOENT says the TARGET is missing, not that the entry is: a dangling
+    // symlink at the lock path answers it too, and reading it as "released"
+    // sent the acquirer straight back into a collision, a hot loop that never
+    // yielded and never reached the budget. Only lstat can tell them apart.
+    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT' && !entryExists(path)) return null;
+    // A directory or a file we may not read cannot be judged (a dangling or
+    // unreadable entry included): it is waited on like a live holder. A lock
+    // path that is a non-empty directory reads as garbled below, so try its age.
     if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'EISDIR') return { text: null, stale: false, pid: null };
     text = '';
   }
@@ -464,6 +469,17 @@ function judgeLockFile(path) {
     try { at = statSync(path).mtimeMs; } catch { return null; }
   }
   return { text, stale: Date.now() - at > LOCK_STALE_MS, pid: null };
+}
+
+/** Whether a directory entry exists at `path`, without following a symlink.
+ * @param {string} path */
+function entryExists(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (err) {
+    return /** @type {NodeJS.ErrnoException} */ (err).code !== 'ENOENT';
+  }
 }
 
 /**
