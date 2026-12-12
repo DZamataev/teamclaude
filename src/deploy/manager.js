@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync as defaultExistsSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { loadConfig as defaultLoadConfig } from '../config.js';
 import {
   DEPLOYMENT_SCHEMA_VERSION,
@@ -57,8 +57,8 @@ const CANDIDATE_SWAP_MAX_ENV = 'TEAMCLAUDE_DEPLOY_TEST_SWAP_MAX';
  * @param {string[]} argv
  * @param {any} [options]
  */
-function defaultRun(command, argv, { cwd, timeoutMs = 30_000, stdio = 'pipe', env } = {}) {
-  const result = spawnSync(command, argv, { cwd, encoding: 'utf8', timeout: timeoutMs, stdio, env });
+function defaultRun(command, argv, { cwd, timeoutMs = 30_000, stdio = 'pipe', env, killSignal } = {}) {
+  const result = spawnSync(command, argv, { cwd, encoding: 'utf8', timeout: timeoutMs, stdio, env, killSignal });
   return {
     code: result.status ?? 1,
     stdout: result.stdout || '',
@@ -184,13 +184,17 @@ export function createDeployManager(dependencies = {}) {
   /**
    * @param {string} variable
    * @param {string} fallback
+   * @param {{ allowZero?: boolean }} [options]
    */
-  function candidateLimit(variable, fallback) {
+  function candidateLimit(variable, fallback, { allowZero = false } = {}) {
     const value = processEnv[variable];
     if (value === undefined || value === '') return fallback;
-    if (CANDIDATE_LIMIT.test(value)) return value;
-    warn(`teamclaude deploy: ignoring invalid ${variable}=${value}; using ${fallback}`);
-    return fallback;
+    // MemoryMax=0 is rejected by systemd 249; zero is meaningful only for swap.
+    if (!CANDIDATE_LIMIT.test(value) || (!allowZero && /^0+[KMG]?$/.test(value))) {
+      warn(`teamclaude deploy: ignoring invalid ${variable}=${value}; using ${fallback}`);
+      return fallback;
+    }
+    return value;
   }
 
   // A root Linux host with a working system manager can put the whole test tree
@@ -233,6 +237,25 @@ export function createDeployManager(dependencies = {}) {
     };
   }
 
+  /**
+   * A scope is not a child of systemd-run, so a timeout has to stop it through
+   * the manager. Wait for it to drain before the home goes away: a worker that
+   * outlives the kill would keep running beside the live proxy without one.
+   * @param {string} unit
+   */
+  async function stopCandidateScope(unit) {
+    run('systemctl', ['kill', '--signal=KILL', unit], { timeoutMs: 10_000 });
+    const deadline = Date.now() + 15_000;
+    let state = '';
+    for (let attempt = 0; attempt < 15 && Date.now() < deadline; attempt += 1) {
+      const result = run('systemctl', ['show', '-p', 'ActiveState', '--value', unit], { timeoutMs: 2_000 });
+      state = String(result?.stdout ?? '').trim();
+      if (commandFailed(result) || state === '' || state === 'inactive' || state === 'failed') return;
+      if (attempt < 14 && Date.now() < deadline) await sleep(1_000);
+    }
+    warn(`teamclaude deploy: candidate scope ${unit} is still ${state || 'active'} after 15s`);
+  }
+
   const runCandidateTests = dependencies.runCandidateTests || (async (/** @type {{ path: string }} */ candidate, /** @type {string} */ nodePath) => {
     // Serially. `node --test` defaults to one worker per core and each worker is
     // a full node process; on a small VPS running the live proxy that overcommits
@@ -241,21 +264,22 @@ export function createDeployManager(dependencies = {}) {
     // safely. A deploy must not be able to take down the thing it is deploying,
     // so the verification step gives up wall-clock time to stay within the
     // machine it runs on.
-    const suffix = now().toISOString().replace(/[-:.]/g, '');
-    const home = join(candidateBaseDir, `teamclaude-candidate-${suffix}`);
-    await fs.mkdir(home, { recursive: true, mode: 0o700 });
-    // mkdir does not tighten a directory left behind by an earlier run.
-    await fs.chmod(home, 0o700);
+    // mkdtemp owns the directory exclusively: a timestamp alone would let two
+    // runs, or a leftover directory, share one home.
+    const home = await fs.mkdtemp(join(candidateBaseDir, 'teamclaude-candidate-'));
     try {
+      await fs.chmod(home, 0o700);
       const argv = candidateTestArgv(candidate);
-      /** @type {string | null} */
-      let unit = null;
+      // systemd 249 names the scope <unit>.scope and expands a bare name passed
+      // to systemctl to .service, so both the launch and the kill use the full
+      // name.
+      const unit = `${basename(home)}.scope`;
+      const managed = candidateManager();
       let command;
       let commandArgv;
-      if (candidateManager()) {
-        unit = `teamclaude-candidate-${suffix}`;
+      if (managed) {
         const memoryMax = candidateLimit(CANDIDATE_MEMORY_MAX_ENV, CANDIDATE_MEMORY_MAX);
-        const swapMax = candidateLimit(CANDIDATE_SWAP_MAX_ENV, CANDIDATE_SWAP_MAX);
+        const swapMax = candidateLimit(CANDIDATE_SWAP_MAX_ENV, CANDIDATE_SWAP_MAX, { allowZero: true });
         command = 'systemd-run';
         commandArgv = [
           '--scope', '--quiet', '--collect', `--unit=${unit}`,
@@ -278,11 +302,14 @@ export function createDeployManager(dependencies = {}) {
         timeoutMs: SUITE_TIMEOUT_MS,
         stdio: 'inherit',
         env: candidateEnv(home),
+        // A preload can install a SIGTERM handler and keep the runner alive past
+        // the deadline; kill it outright. A timeout is a failure even when the
+        // runner afterwards reports exit code 0.
+        killSignal: 'SIGKILL',
       });
-      if (result?.timedOut && unit) {
-        // The scope is not a child of systemd-run: kill the unit so no test
-        // worker keeps running beside the live proxy after the timeout.
-        run('systemctl', ['kill', '--signal=KILL', unit], { timeoutMs: 10_000 });
+      if (result?.timedOut) {
+        if (managed) await stopCandidateScope(unit);
+        throw new Error('candidate tests timed out');
       }
       if (commandFailed(result)) throw new Error(`candidate tests exited ${result?.code ?? result?.status ?? 'unknown'}`);
     } finally {

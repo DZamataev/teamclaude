@@ -77,22 +77,23 @@ the candidate. A failed restart or health check restores the exact previous
 The suite runs beside the live proxy, so it is isolated from it. Its environment
 is built rather than inherited: `PATH`, `LANG`, `LC_ALL`, and a fresh private
 home (`HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`,
-`XDG_CACHE_HOME`, `TMPDIR`) under `/var/tmp/teamclaude-candidate-<timestamp>`
-with mode `0700` on Linux. The directory is removed after the run, including on
-failure. `NODE_OPTIONS` and every `TEAMCLAUDE_*`/`TEAMROUTER_*` variable are not
-passed. When the candidate contains `test-helpers/isolate-env.js`, it is loaded
-with `--import`.
+`XDG_CACHE_HOME`, `TMPDIR`) created exclusively under
+`/var/tmp/teamclaude-candidate-<id>` with mode `0700` on Linux. The directory is
+removed after the run, including on failure. `NODE_OPTIONS` and every
+`TEAMCLAUDE_*`/`TEAMROUTER_*` variable are not passed. When the candidate
+contains `test-helpers/isolate-env.js`, it is loaded with `--import`.
 
 On a root Linux host with a running or degraded systemd, the suite runs in a
-transient `teamclaude-candidate-<timestamp>` scope capped by `MemoryMax=400M`,
+transient `teamclaude-candidate-<id>.scope` capped by `MemoryMax=400M`,
 `MemorySwapMax=512M`, and `CPUWeight=20`, with `oom_score_adj=500` and
-`nice 19`. A timeout kills the whole scope before the home is removed. Use
+`nice 19`. A timeout fails the deploy and kills the whole scope, waiting up to
+15 seconds for it to become inactive before the home is removed. Use
 `TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX` / `TEAMCLAUDE_DEPLOY_TEST_SWAP_MAX` to
 override the caps for one deploy; the value must be digits with an optional
-`K`, `M`, or `G` suffix, and an invalid value is ignored with a warning. Without
-systemd the same command runs under `choom` and `nice`, or under `nice` alone on
-macOS; the deploy prints which path it used. A suite failure inside the cap is a
-deploy failure, never retried.
+`K`, `M`, or `G` suffix, an invalid value or a zero memory cap is ignored with a
+warning, and zero is still valid for swap. Without systemd the same command runs
+under `choom` and `nice`, or under `nice` alone on macOS; the deploy prints which
+path it used. A suite failure inside the cap is a deploy failure, never retried.
 
 The candidate worktree is retained when deployment fails, making it available
 for diagnosis.
