@@ -268,6 +268,51 @@ test('overage is compared and weighted raw, then capped at the wire', () => {
   assert.equal(out.seven_day_sonnet, null, 'no account meters Sonnet itself');
 });
 
+test('a negative family reading contributes zero, not negative capacity', () => {
+  const RESET_MON = 1793581200000;
+  const RESET_THU = 1793840400000;
+  const out = oauthUsage({
+    accounts: [
+      {
+        tier: { weight: 20 },
+        sessionWindow: false,
+        weeklyWindow: true,
+        buckets: {
+          fiveHour: null,
+          weeklyShared: { utilization: 0, resetAt: RESET_MON, source: 'unified7d' },
+          weeklySonnet: { utilization: 0, resetAt: RESET_MON, source: 'unified7d' },
+          weeklyFable: { utilization: -0.5, resetAt: RESET_MON, source: 'unified7dFable' },
+        },
+      },
+      {
+        tier: { weight: 5 },
+        sessionWindow: false,
+        weeklyWindow: true,
+        buckets: {
+          fiveHour: null,
+          weeklyShared: { utilization: 0.6, resetAt: RESET_THU, source: 'unified7d' },
+          weeklySonnet: { utilization: 0.6, resetAt: RESET_THU, source: 'unified7d' },
+          weeklyFable: { utilization: 0.6, resetAt: RESET_THU, source: 'unified7d' },
+        },
+      },
+    ],
+    aggregate: {
+      fiveHour: null,
+      weeklyShared: { utilization: 0.12, nextResetAt: RESET_MON },
+      weeklySonnet: { utilization: 0.12, nextResetAt: RESET_MON },
+      weeklyFable: { utilization: 0.12, nextResetAt: RESET_MON },
+    },
+  });
+  // The 20x account's raw -0.5 is floored to 0: (20*0 + 5*0.6) / 25 = 0.12.
+  assert.deepEqual(out.limits, [{
+    kind: 'weekly_scoped',
+    group: 'weekly',
+    percent: 12,
+    resets_at: '2026-11-02T01:00:00.000Z',
+    scope: { model: { display_name: 'Fable' } },
+  }]);
+});
+
 test('an unrepresentable reset keeps the row and the rest of the response', () => {
   const sharedReset = 1793667600493;
   for (const reset of [8.64e15 + 1, Number.MAX_SAFE_INTEGER]) {
