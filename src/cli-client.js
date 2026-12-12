@@ -211,6 +211,12 @@ export async function clientCommand(argv, { notifyRunningServer }) {
           const holder = survivors.find(other => other?.key === shared.key);
           throw clientCommandError(`Client "${sanitizeText(name)}" shares its key with "${sanitizeText(configuredClientName(holder?.name))}"; that key would remain valid. Remove both, or rotate this client's key first.`);
         }
+        // No key at all is not "locked": resolveClientAuth reads it as open
+        // access, whatever trustLoopback says. Revoking the last credential
+        // must not hand the pool to every caller.
+        if (!disk.proxy?.apiKey && usableConfiguredClients(survivors).length === 0) {
+          throw clientCommandError(`Refusing to remove the last client key: proxy.apiKey is unset, so the proxy would accept every caller without a key. Set proxy.apiKey first, or add another client key.`);
+        }
         removed = matches.length;
         disk.proxy.clientKeys = survivors;
       });

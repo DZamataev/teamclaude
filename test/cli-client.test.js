@@ -475,6 +475,43 @@ test('client remove refuses a key another client still holds', async () => {
 
 // The ordinary case must keep working: a client with its own key is removed
 // even while other clients exist.
+test('client remove refuses to leave the proxy with no credential at all', async () => {
+  const configPath = await writeConfig({ apiKey: null, clientKeys: [{ name: 'only', key: 'only-key' }] });
+  const before = await readFile(configPath, 'utf8');
+  const res = await runCli(configPath, ['client', 'remove', 'only']);
+
+  assert.equal(res.code, 2);
+  assert.match(res.stderr, /proxy\.apiKey is unset/);
+  assert.match(res.stderr, /accept every caller without a key/);
+  assert.match(res.stderr, /Set proxy\.apiKey first, or add another client key/);
+  assert.equal(await readFile(configPath, 'utf8'), before, 'the config is untouched');
+
+  // A malformed survivor is not a usable key, so it does not keep the gate closed.
+  const malformed = await writeConfig({ apiKey: null, clientKeys: [
+    { name: 'only', key: 'only-key' },
+    { name: 'broken', key: '' },
+  ] });
+  const beforeMalformed = await readFile(malformed, 'utf8');
+  const refused = await runCli(malformed, ['client', 'remove', 'only']);
+  assert.equal(refused.code, 2, refused.stderr);
+  assert.equal(await readFile(malformed, 'utf8'), beforeMalformed);
+});
+
+test('client remove allows the last key when a shared apiKey or another usable key remains', async () => {
+  const withShared = await writeConfig({ clientKeys: [{ name: 'only', key: 'only-key' }] });
+  const shared = await runCli(withShared, ['client', 'remove', 'only']);
+  assert.equal(shared.code, 0, shared.stderr);
+  assert.deepEqual((await readProxy(withShared)).clientKeys, []);
+
+  const withPeer = await writeConfig({ apiKey: null, clientKeys: [
+    { name: 'a', key: 'a-key' },
+    { name: 'b', key: 'b-key' },
+  ] });
+  const peer = await runCli(withPeer, ['client', 'remove', 'a']);
+  assert.equal(peer.code, 0, peer.stderr);
+  assert.deepEqual((await readProxy(withPeer)).clientKeys, [{ name: 'b', key: 'b-key' }]);
+});
+
 test('client remove still revokes a key no one else holds', async () => {
   const configPath = await writeConfig({ clientKeys: [
     { name: 'laptop', key: 'laptop-only' },

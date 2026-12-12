@@ -223,11 +223,11 @@ test('a family tie takes the earlier reset of the two terms', () => {
   }]);
 });
 
-test('overage is compared and weighted raw, then capped at the wire', () => {
-  // 20x own Fable 101% (Wednesday) beats its shared 100% (Monday); the 5x
-  // account's shared week is 60% (Thursday). Pool = (20*1.01 + 5*0.60) / 25
-  // = 0.928, and the governing reset is the own meter's Wednesday, not the
-  // Monday that clamped inputs would have made a tie.
+test('overage is compared raw but capped per account before weighting', () => {
+  // Equal-weight accounts: A's own Fable is 170% (Wednesday) and beats its
+  // shared 100% (Monday), B's shared week is 30% (Thursday). The reset still
+  // comes from A's own meter (raw comparison), but A counts as at most a full
+  // allowance: (1 + 0.3) / 2 = 0.65, so B's remaining 70% is not erased.
   const MON = 1793581200000;
   const WED = 1793754000000;
   const THU = 1793840400000;
@@ -245,26 +245,26 @@ test('overage is compared and weighted raw, then capped at the wire', () => {
         weeklyWindow: true,
         buckets: {
           ...shared(1.0, MON),
-          weeklyFable: { utilization: 1.01, resetAt: WED, source: 'unified7dFable' },
+          weeklyFable: { utilization: 1.7, resetAt: WED, source: 'unified7dFable' },
         },
       },
-      { tier: { weight: 5 }, sessionWindow: false, weeklyWindow: true, buckets: shared(0.6, THU) },
+      { tier: { weight: 20 }, sessionWindow: false, weeklyWindow: true, buckets: shared(0.3, THU) },
     ],
     aggregate: {
       fiveHour: null,
-      weeklyShared: { utilization: 0.92, nextResetAt: MON },
-      weeklySonnet: { utilization: 0.92, nextResetAt: MON },
-      weeklyFable: { utilization: 0.928, nextResetAt: WED },
+      weeklyShared: { utilization: 0.65, nextResetAt: MON },
+      weeklySonnet: { utilization: 0.65, nextResetAt: MON },
+      weeklyFable: { utilization: 0.65, nextResetAt: WED },
     },
   });
   assert.deepEqual(out.limits, [{
     kind: 'weekly_scoped',
     group: 'weekly',
-    percent: 92.8,
+    percent: 65,
     resets_at: '2026-11-04T01:00:00.000Z',
     scope: { model: { display_name: 'Fable' } },
   }]);
-  assert.deepEqual(out.seven_day, { utilization: 92, resets_at: '2026-11-02T01:00:00.000Z' });
+  assert.deepEqual(out.seven_day, { utilization: 65, resets_at: '2026-11-02T01:00:00.000Z' });
   assert.equal(out.seven_day_sonnet, null, 'no account meters Sonnet itself');
 });
 
