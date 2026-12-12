@@ -100,7 +100,7 @@ removed after the run, including on failure. `NODE_OPTIONS` and every
 contains `test-helpers/isolate-env.js`, it is loaded with `--import`.
 
 On a root Linux host with a running or degraded systemd, the suite runs in a
-transient `teamclaude-candidate-<id>.scope` capped by `MemoryMax=800M`,
+transient `teamclaude-candidate-<id>.scope` capped by `MemoryMax=300M`,
 `MemorySwapMax=512M`, and `CPUWeight=20`, with `oom_score_adj=500` and
 `nice 19`. A timeout fails the deploy and kills the whole scope, waiting up to
 15 seconds for it to become inactive before the home is removed; the managed
@@ -108,9 +108,9 @@ scope is torn down after every candidate run, including a nonzero exit and a
 runner that throws, so workers left by an early runner exit do not survive. The
 kill is retried while the scope still exists, and a missing or already collected
 scope counts as stopped. If cleanup cannot be verified, the home is kept and the
-deploy stops before activation. The 800M cap
-was calibrated on a 957 MB / 1 vCPU replica, where the candidate suite's tree
-peaked at ~580 MiB summed RSS, plus 30% margin. Another host can override it for
+deploy stops before activation. The 300M cap was calibrated from the candidate
+scope's cgroup peak of ~215 MiB on a 957 MB / 1 vCPU replica, plus 30% margin.
+Another host can override it for
 one deploy with `TEAMCLAUDE_DEPLOY_TEST_MEMORY_MAX` /
 `TEAMCLAUDE_DEPLOY_TEST_SWAP_MAX`; the value must be digits with an optional
 `K`, `M`, or `G` suffix, an invalid value or a zero memory cap is ignored with a

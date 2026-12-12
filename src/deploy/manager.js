@@ -46,7 +46,7 @@ const HEALTH_PROBE_TIMEOUT_MS = 5_000;
 // The calibrated cap for the candidate suite. These are the values measured on
 // the production-shaped host; a deploy can override either one for its own run
 // through the environment variables below without editing the release.
-export const CANDIDATE_MEMORY_MAX = '800M';
+export const CANDIDATE_MEMORY_MAX = '300M';
 export const CANDIDATE_SWAP_MAX = '512M';
 export const CANDIDATE_CPU_WEIGHT = 20;
 export const CANDIDATE_OOM_SCORE_ADJ = 500;
