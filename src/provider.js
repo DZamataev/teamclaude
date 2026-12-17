@@ -63,7 +63,7 @@ export const DEFAULT_PROVIDER = 'anthropic';
  */
 export function providerOf(account) {
   const id = account?.provider;
-  return (id && PROVIDERS[id]) ? id : DEFAULT_PROVIDER;
+  return (id && /** @type {Record<string, unknown>} */ (PROVIDERS)[id]) ? id : DEFAULT_PROVIDER;
 }
 
 /**
@@ -79,6 +79,9 @@ export function providerOf(account) {
  * what lets a third-party backend (a `upstream` + `modelMap` account) serve
  * whichever app is asking, instead of being fenced off by a provider field it
  * never set.
+ *
+ * @param {Record<string, any>|null|undefined} account
+ * @returns {boolean}
  */
 export function isSubscriptionAccount(account) {
   return account?.type === 'oauth';
@@ -124,19 +127,33 @@ const NEVER_INTERCEPT = new Set(['ab.chatgpt.com']);
  * Exact match, never a suffix: a subdomain of a provider is a different service
  * (see NEVER_INTERCEPT), and matching loosely would have the proxy terminate TLS
  * for hosts nobody asked it to read.
+ *
+ * @param {string|null|undefined} host
+ * @returns {string|null}
  */
 export function providerForHost(host) {
   if (!host || NEVER_INTERCEPT.has(host)) return null;
-  return PROVIDER_HOSTS[host] || null;
+  return /** @type {Record<string, string>} */ (PROVIDER_HOSTS)[host] || null;
 }
 
-/** Whether `host` is one we deliberately refuse to intercept. */
+/**
+ * Whether `host` is one we deliberately refuse to intercept.
+ *
+ * @param {string} host
+ * @returns {boolean}
+ */
 export function isNeverIntercepted(host) {
   return NEVER_INTERCEPT.has(host);
 }
 
-/** Hosts to intercept for the providers this config actually uses. */
+/**
+ * Hosts to intercept for the providers this config actually uses.
+ *
+ * @param {Array<Record<string, any>|null|undefined>} [accounts]
+ * @returns {string[]}
+ */
 export function interceptHostsFor(accounts = []) {
+  /** @type {Set<string>} */
   const wanted = new Set();
   for (const [host, id] of Object.entries(PROVIDER_HOSTS)) {
     // Anthropic is always intercepted — it is the default provider and the
@@ -148,7 +165,12 @@ export function interceptHostsFor(accounts = []) {
   return [...wanted];
 }
 
-/** Whether `id` names a provider we know how to talk to. */
+/**
+ * Whether `id` names a provider we know how to talk to.
+ *
+ * @param {string} id
+ * @returns {boolean}
+ */
 export function isKnownProvider(id) {
   return Object.hasOwn(PROVIDERS, id);
 }
@@ -169,6 +191,9 @@ const CODEX_PATHS = ['/backend-api/codex'];
  * `/v1/messages` and Codex to `/backend-api/codex/responses`, so the path alone
  * says which pool of accounts is eligible. No second listener, no
  * client-supplied hint that could disagree with the body.
+ *
+ * @param {unknown} url
+ * @returns {keyof typeof PROVIDERS}
  */
 export function providerForPath(url) {
   // Read on the classification path, never rewritten: the request goes out with
@@ -196,6 +221,10 @@ export function providerForPath(url) {
  *   a token to one ChatGPT account. It is the direct counterpart of the
  *   `account_uuid` that the Anthropic path patches into the request body —
  *   a header here, so no body rewrite is involved.
+ *
+ * @param {import('node:http').OutgoingHttpHeaders} headers
+ * @param {Record<string, any>} account
+ * @returns {void}
  */
 export function applyAuthHeaders(headers, account) {
   const provider = providerOf(account);
@@ -223,6 +252,10 @@ export const LOCAL_AI_UPSTREAM = 'http://127.0.0.1';
  * one, because it predates providers and existing configs set it meaning
  * "where Anthropic lives". Applying it to Codex would silently send OpenAI
  * traffic to an Anthropic host.
+ *
+ * @param {Record<string, any>|null|undefined} account
+ * @param {string|null|undefined} configuredUpstream
+ * @returns {string}
  */
 export function upstreamFor(account, configuredUpstream) {
   // A local-AI account is served by the managed oxinfer instance on loopback;
@@ -235,7 +268,12 @@ export function upstreamFor(account, configuredUpstream) {
   return configuredUpstream || PROVIDERS.anthropic.upstream;
 }
 
-/** Whether the Anthropic-only body rewrites apply to this account. */
+/**
+ * Whether the Anthropic-only body rewrites apply to this account.
+ *
+ * @param {Record<string, any>|null|undefined} account
+ * @returns {boolean}
+ */
 export function rewritesBody(account) {
   return PROVIDERS[providerOf(account)].rewritesBody;
 }
