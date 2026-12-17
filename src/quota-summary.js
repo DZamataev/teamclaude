@@ -37,7 +37,7 @@ function clean(/** @type {number} */ value) {
 
 /**
  * @param {number|null|undefined} utilization
- * @param {number|null|undefined} resetAt
+ * @param {number|string|null|undefined} resetAt
  * @param {string} source
  */
 function bucket(utilization, resetAt, source) {
@@ -70,7 +70,7 @@ function backendWindow(/** @type {any} */ window, /** @type {string} */ source, 
 /**
  * @param {number|null|undefined} limit
  * @param {number|null|undefined} remaining
- * @param {number|null|undefined} resetAt
+ * @param {string|null|undefined} resetAt
  * @param {string} source
  */
 function standardBucket(limit, remaining, resetAt, source) {
