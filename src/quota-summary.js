@@ -1,6 +1,9 @@
 import { creditView } from './api-credit.js';
 
-/** Resolve a subscription's quota capacity relative to a Claude Pro account. */
+/**
+ * Resolve a subscription's quota capacity relative to a Claude Pro account.
+ * @param {Record<string, any>} account
+ */
 export function quotaTier(account) {
   const rateLimitTier = account.rateLimitTier || null;
   const seatTier = account.seatTier || null;
@@ -28,10 +31,15 @@ export function quotaTier(account) {
 
 const BUCKETS = ['fiveHour', 'weeklyShared', 'weeklySonnet', 'weeklyFable'];
 
-function clean(value) {
+function clean(/** @type {number} */ value) {
   return Math.round(value * 1e12) / 1e12;
 }
 
+/**
+ * @param {number|null|undefined} utilization
+ * @param {number|null|undefined} resetAt
+ * @param {string} source
+ */
 function bucket(utilization, resetAt, source) {
   if (utilization == null) return null;
   const used = Number(utilization);
@@ -59,12 +67,19 @@ function backendWindow(/** @type {any} */ window, /** @type {string} */ source, 
   return value && { ...value, observedAt: typeof at === 'number' && Number.isFinite(at) ? at : null };
 }
 
+/**
+ * @param {number|null|undefined} limit
+ * @param {number|null|undefined} remaining
+ * @param {number|null|undefined} resetAt
+ * @param {string} source
+ */
 function standardBucket(limit, remaining, resetAt, source) {
   if (limit == null || remaining == null || Number(limit) <= 0) return null;
   const value = bucket(1 - Number(remaining) / Number(limit), resetAt, source);
   return value && { ...value, limit: Number(limit), remainingAmount: Number(remaining) };
 }
 
+/** @param {Record<string, any>} quota an account's `quota` (emptyQuota in account-manager.js) */
 function accountBuckets(quota) {
   const shared = bucket(quota.unified7d, quota.unified7dReset, 'unified7d');
   const backend = quota.backend?.windows ?? null;
@@ -95,6 +110,11 @@ function accountBuckets(quota) {
   return buckets;
 }
 
+/**
+ * @param {Array<{ tier: ReturnType<typeof quotaTier>, buckets: ReturnType<typeof accountBuckets> }>} accounts
+ *   the per-account summaries buildQuotaSummary builds
+ * @param {string} key a BUCKETS name
+ */
 function aggregateBucket(accounts, key) {
   let capacityWeight = 0;
   let usedWeight = 0;
